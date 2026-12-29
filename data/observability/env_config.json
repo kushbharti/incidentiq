@@ -1,0 +1,32 @@
+{
+  "checkout": {
+    "current": {
+      "PAYMENT_API_URL": "https://bad.invalid/charge",
+      "TIMEOUT_SECONDS": "5",
+      "LOG_LEVEL": "INFO",
+      "DEBUG": "false",
+      "PAYMENT_API_KEY": "sk-proj-supersecretvalue999999",
+      "DATABASE_PASSWORD": "must-never-be-exposed"
+    },
+    "previous": {
+      "PAYMENT_API_URL": "https://payments.example.com/charge",
+      "TIMEOUT_SECONDS": "5",
+      "LOG_LEVEL": "INFO",
+      "DEBUG": "false",
+      "PAYMENT_API_KEY": "sk-proj-oldsecretvalue111111",
+      "DATABASE_PASSWORD": "must-never-be-exposed"
+    }
+  },
+  "api": {
+    "current": {
+      "LOG_LEVEL": "INFO",
+      "DEBUG": "false",
+      "REQUEST_TIMEOUT_SECONDS": "30"
+    },
+    "previous": {
+      "LOG_LEVEL": "INFO",
+      "DEBUG": "false",
+      "REQUEST_TIMEOUT_SECONDS": "30"
+    }
+  }
+}

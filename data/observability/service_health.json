@@ -1,0 +1,26 @@
+{
+  "checkout": {
+    "status": "degraded",
+    "error_rate_pct": 14.8,
+    "p95_latency_ms": 5012,
+    "uptime_pct": 99.4,
+    "checked_at": "2026-12-05T14:06:15Z",
+    "notes": "Elevated timeouts calling outbound payment-api"
+  },
+  "payments-db": {
+    "status": "healthy",
+    "error_rate_pct": 0.0,
+    "p95_latency_ms": 9,
+    "uptime_pct": 99.99,
+    "checked_at": "2026-12-05T14:06:15Z",
+    "notes": "Database connections and replication lag within normal range"
+  },
+  "api": {
+    "status": "healthy",
+    "error_rate_pct": 0.2,
+    "p95_latency_ms": 84,
+    "uptime_pct": 99.95,
+    "checked_at": "2026-12-05T14:06:15Z",
+    "notes": "Normal traffic"
+  }
+}

@@ -22,6 +22,7 @@ ENV/
 .coverage.*
 htmlcov/
 coverage.xml
+docs/
 
 # Environment variables & secrets (keep .env.example tracked)
 .env
@@ -80,3 +81,10 @@ Desktop.ini
 
 # Local reference PDF (kept out of public repo by default)
 Incident_PR_Triage_Agent_Project_Guide.pdf
+
+# Frontend (React / Vite)
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
