@@ -1,0 +1,353 @@
+"""Regression tests for Phase 3 dual-evidence, refutation, and citation gates."""
+
+from __future__ import annotations
+
+from incidentiq.agents.nodes.ledger import (
+    derive_hypothesis_verdict,
+    is_file_absent_in_changes,
+    make_update_ledger_node,
+)
+from incidentiq.agents.nodes.report import make_draft_report_node
+from incidentiq.agents.state import (
+    EvidenceEvaluationOutput,
+    EvidenceItem,
+    HypothesisItem,
+    ReportDraftOutput,
+    ToolResultPayload,
+)
+from incidentiq.schemas.incidents import ParsedIncident
+
+_CALC_FAILURE_LINES = [
+    "tests/test_app.py::test_calculate_endpoint_discount FAILED",
+    "E   AssertionError: assert 110.0 == 90.0",
+    "E    +  where 110.0 = calculate_total(100.0, 1, 10.0)",
+]
+_CALC_DIFF_HUNKS = [
+    "file: src/shop/service.py (modified, +1/-1)\n"
+    "@@ -10,3 +10,3 @@ def calculate_total(price, qty, discount):\n"
+    "-    return round(subtotal - discount, 2)\n"
+    "+    return round(subtotal + discount, 2)"
+]
+_CALC_CHANGED_FILES = ["src/shop/service.py"]
+
+
+def test_h1_wrongly_refuted_without_verifiable_evidence_becomes_inconclusive() -> None:
+    """When evaluator sets falsifier_observed='yes' with no quote or absent file, do NOT refute."""
+    status, is_sup, is_ref, proof_ok, note = derive_hypothesis_verdict(
+        falsifier_observed="yes",
+        direct_proof_observed=False,
+        supporting_log_quote=None,
+        refuting_quote=None,
+        refuted_absent_file=None,
+        tool_output='{"conclusion": "failure"}',
+        ci_failure_lines=_CALC_FAILURE_LINES,
+        ci_diff_hunks=_CALC_DIFF_HUNKS,
+        ci_changed_files=_CALC_CHANGED_FILES,
+    )
+    assert (status, is_sup, is_ref, proof_ok) == ("inconclusive", False, False, False)
+    assert note is not None and "refutation rejected" in note.lower()
+
+
+def test_fabricated_refuting_quote_becomes_inconclusive() -> None:
+    status, is_sup, is_ref, proof_ok, note = derive_hypothesis_verdict(
+        falsifier_observed="yes",
+        direct_proof_observed=False,
+        supporting_log_quote=None,
+        refuting_quote="this contradicting line was invented by the LLM",
+        tool_output="actual tool output without that line",
+        ci_failure_lines=_CALC_FAILURE_LINES,
+        ci_diff_hunks=_CALC_DIFF_HUNKS,
+        ci_changed_files=_CALC_CHANGED_FILES,
+    )
+    assert (status, is_sup, is_ref, proof_ok) == ("inconclusive", False, False, False)
+    assert note is not None
+
+
+def test_absence_claim_verified_against_changed_files() -> None:
+    assert is_file_absent_in_changes("pyproject.toml", _CALC_CHANGED_FILES) is True
+    assert is_file_absent_in_changes("src/shop/service.py", _CALC_CHANGED_FILES) is False
+    assert is_file_absent_in_changes("service.py", _CALC_CHANGED_FILES) is False
+    assert is_file_absent_in_changes("pyproject.toml", []) is False
+
+    # True absence claim -> refuted
+    status, is_sup, is_ref, _, _ = derive_hypothesis_verdict(
+        falsifier_observed="yes",
+        direct_proof_observed=False,
+        supporting_log_quote=None,
+        refuted_absent_file="pyproject.toml",
+        tool_output="changed files: src/shop/service.py",
+        ci_changed_files=_CALC_CHANGED_FILES,
+    )
+    assert (status, is_sup, is_ref) == ("refuted", False, True)
+
+    # False absence claim (file WAS actually modified) -> inconclusive
+    status2, is_sup2, is_ref2, _, note2 = derive_hypothesis_verdict(
+        falsifier_observed="yes",
+        direct_proof_observed=False,
+        supporting_log_quote=None,
+        refuted_absent_file="src/shop/service.py",
+        tool_output="changed files: src/shop/service.py",
+        ci_changed_files=_CALC_CHANGED_FILES,
+    )
+    assert (status2, is_sup2, is_ref2) == ("inconclusive", False, False)
+    assert note2 is not None
+
+
+def test_related_ci_log_and_diff_supports_hypothesis() -> None:
+    status, is_sup, is_ref, proof_ok, note = derive_hypothesis_verdict(
+        falsifier_observed="no",
+        direct_proof_observed=True,
+        supporting_log_quote="E   AssertionError: assert 110.0 == 90.0",
+        supporting_diff_quote="+    return round(subtotal + discount, 2)",
+        tool_output="\n".join(_CALC_DIFF_HUNKS),
+        ci_failure_lines=_CALC_FAILURE_LINES,
+        ci_diff_hunks=_CALC_DIFF_HUNKS,
+        ci_changed_files=_CALC_CHANGED_FILES,
+    )
+    assert (status, is_sup, is_ref, proof_ok, note) == ("supported", True, False, True, None)
+
+
+def test_related_dependency_ci_log_and_diff_supports_hypothesis() -> None:
+    dep_logs = ["ERROR: No matching distribution found for fastapi==999.999.999"]
+    dep_hunks = [
+        "file: pyproject.toml (modified, +1/-1)\n"
+        "@@ -4,3 +4,3 @@ dependencies = [\n"
+        '-    "fastapi>=0.110",\n'
+        '+    "fastapi==999.999.999",'
+    ]
+    status, is_sup, is_ref, proof_ok, note = derive_hypothesis_verdict(
+        falsifier_observed="no",
+        direct_proof_observed=True,
+        supporting_log_quote="ERROR: No matching distribution found for fastapi==999.999.999",
+        supporting_diff_quote='+    "fastapi==999.999.999",',
+        tool_output=dep_hunks[0],
+        ci_failure_lines=dep_logs,
+        ci_diff_hunks=dep_hunks,
+        ci_changed_files=["pyproject.toml"],
+    )
+    assert (status, is_sup, is_ref, proof_ok, note) == ("supported", True, False, True, None)
+
+
+def test_unrelated_log_and_diff_must_not_be_supported() -> None:
+    unrelated_logs = [
+        "tests/test_auth.py::test_login_token FAILED",
+        "E   KeyError: 'refresh_token'",
+    ]
+    unrelated_hunks = [
+        "file: src/math/rounding.py (modified, +1/-1)\n"
+        "@@ -2,3 +2,3 @@ def round_currency(amount):\n"
+        "-    return round(amount, 2)\n"
+        "+    return round(amount, 3)"
+    ]
+    status, is_sup, is_ref, proof_ok, note = derive_hypothesis_verdict(
+        falsifier_observed="no",
+        direct_proof_observed=True,
+        supporting_log_quote="E   KeyError: 'refresh_token'",
+        supporting_diff_quote="+    return round(amount, 3)",
+        tool_output=unrelated_hunks[0],
+        ci_failure_lines=unrelated_logs,
+        ci_diff_hunks=unrelated_hunks,
+        ci_changed_files=["src/math/rounding.py"],
+    )
+    assert (status, is_sup, is_ref, proof_ok) == ("inconclusive", False, False, False)
+    assert note is not None and "no related" in note.lower()
+
+
+def test_generic_stem_does_not_falsely_link_unrelated_log_and_diff() -> None:
+    """Mentioning 'service' in a log must NOT link to an unrelated change in src/app/service.py."""
+    logs = ["E   RuntimeError: payment service unreachable during handshake"]
+    hunks = [
+        "file: src/app/service.py (modified, +1/-1)\n"
+        "@@ -40,3 +40,3 @@ def format_banner(title):\n"
+        '-    return f"[{title}]"\n'
+        '+    return f"<{title}>"'
+    ]
+    status, is_sup, _, proof_ok, _ = derive_hypothesis_verdict(
+        falsifier_observed="no",
+        direct_proof_observed=True,
+        supporting_log_quote="E   RuntimeError: payment service unreachable during handshake",
+        supporting_diff_quote='+    return f"<{title}>"',
+        tool_output=hunks[0],
+        ci_failure_lines=logs,
+        ci_diff_hunks=hunks,
+        ci_changed_files=["src/app/service.py"],
+    )
+    assert (status, is_sup, proof_ok) == ("inconclusive", False, False)
+
+
+def test_ci_support_missing_either_quote_is_rejected() -> None:
+    status, is_sup, _, proof_ok, _ = derive_hypothesis_verdict(
+        falsifier_observed="no",
+        direct_proof_observed=True,
+        supporting_log_quote="E   AssertionError: assert 110.0 == 90.0",
+        supporting_diff_quote=None,
+        tool_output="\n".join(_CALC_DIFF_HUNKS),
+        ci_failure_lines=_CALC_FAILURE_LINES,
+        ci_diff_hunks=_CALC_DIFF_HUNKS,
+        ci_changed_files=_CALC_CHANGED_FILES,
+    )
+    assert (status, is_sup, proof_ok) == ("inconclusive", False, False)
+
+
+async def test_update_ledger_passes_ci_context_on_every_hypothesis() -> None:
+    captured_prompts: list[str] = []
+
+    class _StubLLM:
+        async def generate_structured(
+            self, *, system_prompt: str, user_prompt: str, response_model: object
+        ) -> tuple[EvidenceEvaluationOutput, int]:
+            captured_prompts.append(user_prompt)
+            return (
+                EvidenceEvaluationOutput(
+                    falsifier_observed="no",
+                    direct_proof_observed=True,
+                    supporting_log_quote="E   AssertionError: assert 110.0 == 90.0",
+                    supporting_diff_quote="+    return round(subtotal + discount, 2)",
+                    summary="calculate_total added discount instead of subtracting.",
+                ),
+                35,
+            )
+
+    node = make_update_ledger_node(_StubLLM())  # type: ignore[arg-type]
+    h1 = HypothesisItem(
+        id="H1",
+        rank=1,
+        claim="calculate_total inverted the discount sign",
+        falsifier="Diff of src/shop/service.py does not alter calculate_total",
+        suggested_tool="github_commit_diff",
+        status="open",
+    )
+    out = await node(
+        {
+            "parsed": ParsedIncident(
+                service="shop",
+                repo="org/shop",
+                commit_sha="dc555e574160be2ba7ecbd3d675ad651f818bc50",
+                error_category="ci_error",
+                error_message="CI failed",
+                parse_status="parsed",
+            ),
+            "hypotheses": [h1],
+            "evidence_log": [],
+            "ci_failure_lines": _CALC_FAILURE_LINES,
+            "ci_diff_hunks": _CALC_DIFF_HUNKS,
+            "ci_changed_files": _CALC_CHANGED_FILES,
+            "last_tool_result": ToolResultPayload(
+                hypothesis_id="H1",
+                tool_name="github_commit_diff",
+                source="github",
+                artifact="github:org/shop@dc555e574160",
+                ok=True,
+                content="metadata-only tool output",
+            ),
+        }
+    )
+    assert out["hypotheses"][0].status == "supported"
+    ev = out["evidence_log"][0]
+    assert ev.verified_log_quote == "E   AssertionError: assert 110.0 == 90.0"
+    assert ev.verified_diff_quote == "+    return round(subtotal + discount, 2)"
+    prompt = captured_prompts[0]
+    assert "assert 110.0 == 90.0" in prompt
+    assert "subtotal + discount" in prompt
+    assert "src/shop/service.py" in prompt
+
+
+async def test_report_guarantees_sha_file_symbol_and_both_quotes() -> None:
+    class _SparseReportLLM:
+        async def generate_structured(
+            self, *, system_prompt: str, user_prompt: str, response_model: object
+        ) -> tuple[ReportDraftOutput, int]:
+            return (
+                ReportDraftOutput(
+                    summary="The CI run failed due to a math bug.",
+                    proposed_root_cause="Inverted sign in discount calculation.",
+                    timeline=["CI failed"],
+                    suggested_next_step="Fix the operator and add a regression check.",
+                    limitations=[],
+                ),
+                40,
+            )
+
+    sha = "dc555e574160be2ba7ecbd3d675ad651f818bc50"
+    ev = EvidenceItem(
+        id="E1",
+        source="github",
+        artifact="github:org/shop@dc555e574160",
+        summary="Matched failure log and diff hunk.",
+        supports=["H1"],
+        verified_log_quote="E   AssertionError: assert 110.0 == 90.0",
+        verified_diff_quote="+    return round(subtotal + discount, 2)",
+    )
+    h1 = HypothesisItem(
+        id="H1",
+        rank=1,
+        claim="Inverted sign in calculate_total",
+        falsifier="Diff does not change calculate_total",
+        status="supported",
+        supporting_evidence_ids=["E1"],
+    )
+    node = make_draft_report_node(_SparseReportLLM())  # type: ignore[arg-type]
+    out = await node(
+        {
+            "commit_sha": sha,
+            "ci_changed_files": _CALC_CHANGED_FILES,
+            "ci_failure_lines": _CALC_FAILURE_LINES,
+            "ci_diff_hunks": _CALC_DIFF_HUNKS,
+            "hypotheses": [h1],
+            "evidence_log": [ev],
+        }
+    )
+    report = out["report_draft"]
+    assert report.outcome == "completed"
+    for target_text in (report.summary, report.proposed_root_cause):
+        assert target_text is not None
+        assert sha in target_text
+        assert "src/shop/service.py" in target_text
+        assert "calculate_total" in target_text
+        assert "E   AssertionError: assert 110.0 == 90.0" in target_text
+        assert "+    return round(subtotal + discount, 2)" in target_text
+
+
+def test_wrong_file_claim_cannot_reuse_another_files_diff_hunk() -> None:
+    """A hypothesis blaming tests/test_app.py must NOT be supported by a service.py diff hunk."""
+    status, is_sup, is_ref, proof_ok, note = derive_hypothesis_verdict(
+        falsifier_observed="no",
+        direct_proof_observed=True,
+        supporting_log_quote="E   AssertionError: assert 110.0 == 90.0",
+        supporting_diff_quote="+    return round(subtotal + discount, 2)",
+        tool_output="\n".join(_CALC_DIFF_HUNKS),
+        claim="The test failures are due to incorrect test expectations in 'tests/test_app.py'.",
+        ci_failure_lines=_CALC_FAILURE_LINES,
+        ci_diff_hunks=_CALC_DIFF_HUNKS,
+        ci_changed_files=_CALC_CHANGED_FILES,
+    )
+    assert (status, is_sup, is_ref, proof_ok) == ("inconclusive", False, False, False)
+    assert note is not None and "different file" in note.lower()
+
+    # Claim naming the actual changed file still passes.
+    ok_status, ok_sup, _, ok_proof, ok_note = derive_hypothesis_verdict(
+        falsifier_observed="no",
+        direct_proof_observed=True,
+        supporting_log_quote="E   AssertionError: assert 110.0 == 90.0",
+        supporting_diff_quote="+    return round(subtotal + discount, 2)",
+        tool_output="\n".join(_CALC_DIFF_HUNKS),
+        claim="Change in 'src/shop/service.py' broke calculate_total.",
+        ci_failure_lines=_CALC_FAILURE_LINES,
+        ci_diff_hunks=_CALC_DIFF_HUNKS,
+        ci_changed_files=_CALC_CHANGED_FILES,
+    )
+    assert (ok_status, ok_sup, ok_proof, ok_note) == ("supported", True, True, None)
+
+
+def test_report_draft_output_ignores_harmless_extra_llm_fields() -> None:
+    parsed = ReportDraftOutput.model_validate(
+        {
+            "summary": "Confirmed root cause.",
+            "proposed_root_cause": "Bad sign in calculate_total",
+            "timeline": ["CI failed"],
+            "suggested_next_step": "Fix operator.",
+            "limitations": [],
+            "evidence": ["extra key sometimes emitted by function_calling"],
+        }
+    )
+    assert parsed.summary == "Confirmed root cause."

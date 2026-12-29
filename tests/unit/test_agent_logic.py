@@ -205,7 +205,7 @@ async def test_update_ledger_links_evidence_deterministically_and_passes_context
                 EvidenceEvaluationOutput(
                     falsifier_observed="no",
                     direct_proof_observed=True,
-                    supporting_quote="https://bad.invalid/charge",
+                    supporting_log_quote="https://bad.invalid/charge",
                     summary="PAYMENT_API_URL changed to bad.invalid",
                 ),
                 42,
@@ -258,41 +258,50 @@ async def test_update_ledger_links_evidence_deterministically_and_passes_context
 def test_derive_hypothesis_verdict_truth_table_and_quote_check() -> None:
     tool_out = "AssertionError: assert 110.0 == 90.0\nmodified: src/demo_shop/service.py"
 
-    # falsifier=yes always -> refuted (even if direct_proof claims True)
+    # falsifier=yes WITH verified refuting quote -> refuted (even if direct_proof claims True)
     assert derive_hypothesis_verdict(
         falsifier_observed="yes",
         direct_proof_observed=True,
-        supporting_quote="AssertionError: assert 110.0 == 90.0",
+        supporting_log_quote="AssertionError: assert 110.0 == 90.0",
+        refuting_quote="modified: src/demo_shop/service.py",
         tool_output=tool_out,
     )[:3] == ("refuted", False, True)
 
-    # falsifier=no + verified verbatim quote -> supported
+    # falsifier=yes WITHOUT refuting quote or absent file -> inconclusive (Phase 3 gate)
+    assert derive_hypothesis_verdict(
+        falsifier_observed="yes",
+        direct_proof_observed=False,
+        supporting_log_quote=None,
+        tool_output=tool_out,
+    )[:3] == ("inconclusive", False, False)
+
+    # falsifier=no + verified verbatim quote (non-CI mode) -> supported
     assert derive_hypothesis_verdict(
         falsifier_observed="no",
         direct_proof_observed=True,
-        supporting_quote="AssertionError: assert 110.0 == 90.0",
+        supporting_log_quote="AssertionError: assert 110.0 == 90.0",
         tool_output=tool_out,
-    ) == ("supported", True, False, True)
+    )[:4] == ("supported", True, False, True)
 
     # falsifier=no + fabricated/missing quote -> inconclusive (rejected)
     assert derive_hypothesis_verdict(
         falsifier_observed="no",
         direct_proof_observed=True,
-        supporting_quote="this line does not exist anywhere",
+        supporting_log_quote="this line does not exist anywhere",
         tool_output=tool_out,
-    ) == ("inconclusive", False, False, False)
+    )[:4] == ("inconclusive", False, False, False)
     assert derive_hypothesis_verdict(
         falsifier_observed="no",
         direct_proof_observed=True,
-        supporting_quote=None,
+        supporting_log_quote=None,
         tool_output=tool_out,
-    ) == ("inconclusive", False, False, False)
+    )[:4] == ("inconclusive", False, False, False)
 
     # falsifier=unclear -> inconclusive regardless of proof flag
     assert derive_hypothesis_verdict(
         falsifier_observed="unclear",
         direct_proof_observed=True,
-        supporting_quote="AssertionError: assert 110.0 == 90.0",
+        supporting_log_quote="AssertionError: assert 110.0 == 90.0",
         tool_output=tool_out,
     )[:3] == ("inconclusive", False, False)
 
@@ -349,7 +358,7 @@ async def test_phase1_regressions_h5_file_only_and_h3_falsifier_not_observed() -
                 EvidenceEvaluationOutput(
                     falsifier_observed="no",
                     direct_proof_observed=False,
-                    supporting_quote=None,
+                    supporting_log_quote=None,
                     summary="Commit listing shows service.py changed; no failure log present.",
                 ),
                 20,
@@ -363,7 +372,7 @@ async def test_phase1_regressions_h5_file_only_and_h3_falsifier_not_observed() -
                 EvidenceEvaluationOutput(
                     falsifier_observed="no",
                     direct_proof_observed=False,
-                    supporting_quote=None,
+                    supporting_log_quote=None,
                     summary="Falsifier ('no recent code edits') was NOT observed.",
                 ),
                 20,

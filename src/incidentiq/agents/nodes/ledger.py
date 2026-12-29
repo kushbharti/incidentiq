@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import re
+from pathlib import Path
 from typing import Any
 
 from incidentiq.agents.budgets import (
@@ -30,6 +32,67 @@ logger = logging.getLogger(__name__)
 MIN_SUPPORTING_QUOTE_CHARS = 6
 _TRIVIAL_QUOTE_TOKENS = frozenset(
     {"fail", "failed", "failure", "error", "errors", "assert", "warning", "passed", "success"}
+)
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}|\d+\.\d+(?:\.\d+)*")
+_FILE_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\."
+    r"(?:py|toml|yml|yaml|json|txt|cfg|ini|lock|js|ts|tsx|jsx|go|rs|java|rb|sql|sh)\b",
+    re.IGNORECASE,
+)
+_HUNK_HEADER_FILE_RE = re.compile(r"^file:\s+(\S+)", re.MULTILINE)
+_GENERIC_IDENTIFIERS = frozenset(
+    {
+        "return",
+        "import",
+        "from",
+        "assert",
+        "true",
+        "false",
+        "none",
+        "null",
+        "error",
+        "errors",
+        "exception",
+        "fail",
+        "failed",
+        "failure",
+        "failures",
+        "test",
+        "tests",
+        "passed",
+        "warning",
+        "warnings",
+        "file",
+        "files",
+        "line",
+        "lines",
+        "modified",
+        "added",
+        "deleted",
+        "raise",
+        "with",
+        "self",
+        "class",
+        "async",
+        "await",
+        "where",
+        "python",
+        "pytest",
+        "info",
+        "debug",
+        "value",
+        "round",
+        "main",
+        "json",
+        "text",
+        "name",
+        "status",
+        "lint",
+        "exit",
+        "code",
+        "process",
+        "completed",
+    }
 )
 
 
@@ -72,29 +135,224 @@ def quote_exists_in_output(quote: str | None, tool_output: str) -> bool:
     return True
 
 
+def _extract_identifiers(text: str) -> set[str]:
+    result: set[str] = set()
+    for match in _IDENT_RE.findall(text):
+        low = match.lower()
+        if low in _GENERIC_IDENTIFIERS:
+            continue
+        result.add(low)
+    return result
+
+
+def is_file_absent_in_changes(filename: str | None, changed_files: list[str]) -> bool:
+    """Verify in code that a claimed-absent file is not in the commit's changed_files list."""
+    if not filename or not filename.strip() or not changed_files:
+        return False
+    target = filename.strip().replace("\\", "/").lower()
+    target_base = Path(target).name
+    for changed in changed_files:
+        norm = changed.strip().replace("\\", "/").lower()
+        if norm == target or Path(norm).name == target_base:
+            return False
+    return True
+
+
+_GENERIC_STEMS = frozenset(
+    {
+        "service",
+        "utils",
+        "helper",
+        "helpers",
+        "config",
+        "common",
+        "types",
+        "models",
+        "schemas",
+        "errors",
+        "client",
+        "server",
+        "routes",
+        "views",
+        "index",
+        "handler",
+        "handlers",
+        "manager",
+        "module",
+        "package",
+    }
+)
+
+
+def quotes_are_related(
+    *,
+    log_quote: str,
+    diff_quote: str,
+    ci_failure_lines: list[str],
+    ci_diff_hunks: list[str],
+    ci_changed_files: list[str],
+) -> bool:
+    """Check in code that the failing log evidence and diff hunk share a concrete symbol/file."""
+    # Scope to the matching diff hunk (which carries file path and `@@ ... def func(` header).
+    matched_hunks = [h for h in ci_diff_hunks if quote_exists_in_output(diff_quote, h)]
+    hunk_context = "\n".join(matched_hunks) if matched_hunks else diff_quote
+
+    # Scope to the matching failure lines plus all extracted CI failure lines for context.
+    log_context = "\n".join(ci_failure_lines) if ci_failure_lines else log_quote
+
+    # 1. File basename/path overlap (e.g., pyproject.toml, service.py, requirements.txt)
+    log_lower = log_context.lower()
+    for file_path in ci_changed_files:
+        base = Path(file_path).name.lower()
+        stem = Path(file_path).stem.lower()
+        if matched_hunks and file_path.lower() not in hunk_context.lower():
+            continue
+        if len(base) >= 4 and (file_path.lower() in log_lower or base in log_lower):
+            return True
+        if len(stem) >= 5 and stem not in _GENERIC_STEMS and stem in log_lower:
+            return True
+
+    # 2. Shared non-trivial identifier / function / version token overlap
+    log_ids = _extract_identifiers(log_context) - _GENERIC_STEMS
+    diff_ids = _extract_identifiers(hunk_context) - _GENERIC_STEMS
+    return bool(log_ids & diff_ids)
+
+
+def claim_matches_diff_files(
+    *,
+    claim: str,
+    diff_quote: str,
+    ci_diff_hunks: list[str],
+) -> bool:
+    """Reject CI support when the claim blames a specific file different from the diff hunk.
+
+    If the claim mentions no file paths/names, returns True (prompt-level checks apply).
+    """
+    if not claim:
+        return True
+    mentioned = {m.replace("\\", "/").lower() for m in _FILE_MENTION_RE.findall(claim)}
+    if not mentioned:
+        return True
+    matched_hunks = [h for h in ci_diff_hunks if quote_exists_in_output(diff_quote, h)]
+    if not matched_hunks:
+        return True
+    hunk_files: set[str] = set()
+    for hunk in matched_hunks:
+        match = _HUNK_HEADER_FILE_RE.search(hunk)
+        if match:
+            fp = match.group(1).replace("\\", "/").lower()
+            hunk_files.add(fp)
+            hunk_files.add(Path(fp).name)
+    if not hunk_files:
+        return True
+    for raw_name in mentioned:
+        if raw_name in hunk_files or Path(raw_name).name in hunk_files:
+            return True
+    return False
+
+
 def derive_hypothesis_verdict(
     *,
     falsifier_observed: FalsifierObserved,
     direct_proof_observed: bool,
-    supporting_quote: str | None,
+    supporting_log_quote: str | None,
+    supporting_diff_quote: str | None = None,
+    refuting_quote: str | None = None,
+    refuted_absent_file: str | None = None,
     tool_output: str,
-) -> tuple[HypothesisStatus, bool, bool, bool]:
-    """Deterministically derive (status, is_supporting, is_refuting, quote_verified).
+    claim: str = "",
+    ci_failure_lines: list[str] | None = None,
+    ci_diff_hunks: list[str] | None = None,
+    ci_changed_files: list[str] | None = None,
+) -> tuple[HypothesisStatus, bool, bool, bool, str | None]:
+    """Deterministically derive (status, is_supporting, is_refuting, proof_verified, note).
 
-    Mapping:
-      - falsifier_observed == "yes"                                -> refuted
-      - falsifier_observed == "no" AND verified direct proof       -> supported
-      - falsifier_observed == "no" AND no/unverified direct proof  -> inconclusive
-      - falsifier_observed == "unclear"                            -> inconclusive
+    Rules:
+      - refuted:   falsifier_observed == "yes" AND (verified refuting_quote OR code-checked
+                   refuted_absent_file not in ci_changed_files). Otherwise inconclusive.
+      - supported: falsifier_observed == "no" AND direct_proof_observed AND:
+                     * CI mode: verified log quote AND verified diff quote AND related symbol/file.
+                     * Non-CI mode: verified supporting_log_quote in tool_output.
+      - otherwise: inconclusive.
     """
-    quote_verified = (
-        quote_exists_in_output(supporting_quote, tool_output) if direct_proof_observed else False
-    )
+    log_lines = ci_failure_lines or []
+    diff_hunks = ci_diff_hunks or []
+    changed_files = ci_changed_files or []
+    is_ci_mode = bool(log_lines or diff_hunks)
+
+    log_corpus = "\n".join(log_lines) if log_lines else tool_output
+    diff_corpus = "\n".join(diff_hunks) if diff_hunks else tool_output
+    combined_corpus = "\n".join(part for part in (tool_output, log_corpus, diff_corpus) if part)
+
     if falsifier_observed == "yes":
-        return "refuted", False, True, quote_verified
-    if falsifier_observed == "no" and direct_proof_observed and quote_verified:
-        return "supported", True, False, True
-    return "inconclusive", False, False, quote_verified
+        absence_verified = is_file_absent_in_changes(refuted_absent_file, changed_files)
+        ref_quote_ok = quote_exists_in_output(refuting_quote, combined_corpus)
+        if absence_verified or ref_quote_ok:
+            return "refuted", False, True, False, None
+        return (
+            "inconclusive",
+            False,
+            False,
+            False,
+            "Claimed refutation rejected — no verified contradicting quote or absent-file proof.",
+        )
+
+    if falsifier_observed == "no" and direct_proof_observed:
+        if is_ci_mode:
+            log_ok = quote_exists_in_output(supporting_log_quote, log_corpus)
+            diff_ok = quote_exists_in_output(supporting_diff_quote, diff_corpus)
+            if not log_ok or not diff_ok:
+                return (
+                    "inconclusive",
+                    False,
+                    False,
+                    False,
+                    "Claimed proof rejected — CI support requires both a verified log quote "
+                    "and a verified diff quote.",
+                )
+            assert supporting_log_quote is not None and supporting_diff_quote is not None
+            if not quotes_are_related(
+                log_quote=supporting_log_quote,
+                diff_quote=supporting_diff_quote,
+                ci_failure_lines=log_lines,
+                ci_diff_hunks=diff_hunks,
+                ci_changed_files=changed_files,
+            ):
+                return (
+                    "inconclusive",
+                    False,
+                    False,
+                    False,
+                    "Claimed proof rejected — log quote and diff quote share no related "
+                    "function, file, or symbol.",
+                )
+            if not claim_matches_diff_files(
+                claim=claim,
+                diff_quote=supporting_diff_quote,
+                ci_diff_hunks=diff_hunks,
+            ):
+                return (
+                    "inconclusive",
+                    False,
+                    False,
+                    False,
+                    "Claimed proof rejected — hypothesis blames a different file than the "
+                    "cited diff hunk.",
+                )
+            return "supported", True, False, True, None
+
+        quote_ok = quote_exists_in_output(supporting_log_quote, tool_output)
+        if quote_ok:
+            return "supported", True, False, True, None
+        return (
+            "inconclusive",
+            False,
+            False,
+            False,
+            "Claimed direct proof rejected — supporting quote was missing or not found verbatim.",
+        )
+
+    return "inconclusive", False, False, False, None
 
 
 def make_update_ledger_node(llm: StructuredLLMClient) -> Any:
@@ -140,6 +398,9 @@ def make_update_ledger_node(llm: StructuredLLMClient) -> Any:
             f"- {e.id} [{e.source}] {e.artifact}: {e.summary}" for e in evidence_log
         )
         doc_note = state.get("documentation_note", "")
+        ci_failure_lines = list(state.get("ci_failure_lines", []))
+        ci_diff_hunks = list(state.get("ci_diff_hunks", []))
+        ci_changed_files = list(state.get("ci_changed_files", []))
 
         try:
             evaluation, used_tokens = await llm.generate_structured(
@@ -154,6 +415,9 @@ def make_update_ledger_node(llm: StructuredLLMClient) -> Any:
                     incident_summary=incident_summary,
                     prior_evidence_text=prior_evidence_text,
                     documentation_note=doc_note,
+                    ci_failure_lines_text="\n".join(ci_failure_lines),
+                    ci_diff_hunks_text="\n\n".join(ci_diff_hunks),
+                    ci_changed_files_text=", ".join(ci_changed_files),
                 ),
                 response_model=EvidenceEvaluationOutput,
             )
@@ -172,18 +436,24 @@ def make_update_ledger_node(llm: StructuredLLMClient) -> Any:
             }
 
         ev_id = f"E{len(evidence_log) + 1}"
-        derived_status, is_supporting, is_refuting, quote_verified = derive_hypothesis_verdict(
-            falsifier_observed=evaluation.falsifier_observed,
-            direct_proof_observed=evaluation.direct_proof_observed,
-            supporting_quote=evaluation.supporting_quote,
-            tool_output=result.content,
-        )
-        summary_text = evaluation.summary
-        if evaluation.direct_proof_observed and not quote_verified:
-            summary_text = (
-                f"{summary_text} [Note: claimed direct proof rejected — "
-                "supporting quote was missing or not found verbatim in tool output.]"
+        derived_status, is_supporting, is_refuting, proof_verified, reject_note = (
+            derive_hypothesis_verdict(
+                falsifier_observed=evaluation.falsifier_observed,
+                direct_proof_observed=evaluation.direct_proof_observed,
+                supporting_log_quote=evaluation.supporting_log_quote,
+                supporting_diff_quote=evaluation.supporting_diff_quote,
+                refuting_quote=evaluation.refuting_quote,
+                refuted_absent_file=evaluation.refuted_absent_file,
+                tool_output=result.content,
+                claim=target.claim,
+                ci_failure_lines=ci_failure_lines,
+                ci_diff_hunks=ci_diff_hunks,
+                ci_changed_files=ci_changed_files,
             )
+        )
+        summary_text = (
+            f"{evaluation.summary} [Note: {reject_note}]" if reject_note else evaluation.summary
+        )
         supports = [target.id] if is_supporting else []
         refutes = [target.id] if is_refuting else []
         evidence_log.append(
@@ -194,7 +464,9 @@ def make_update_ledger_node(llm: StructuredLLMClient) -> Any:
                 summary=summary_text,
                 supports=supports,
                 refutes=refutes,
-                excerpt_redacted=result.content[:500] or None,
+                excerpt_redacted=result.content[:2_000] or None,
+                verified_log_quote=evaluation.supporting_log_quote if proof_verified else None,
+                verified_diff_quote=evaluation.supporting_diff_quote if proof_verified else None,
             )
         )
 
@@ -207,7 +479,7 @@ def make_update_ledger_node(llm: StructuredLLMClient) -> Any:
         trace.append(
             f"update_ledger: recorded {ev_id} ({result.artifact}) "
             f"falsifier={evaluation.falsifier_observed} "
-            f"proof={evaluation.direct_proof_observed and quote_verified} "
+            f"proof={proof_verified} "
             f"-> {target.id}={target.status}"
         )
         return {

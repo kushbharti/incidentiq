@@ -82,7 +82,10 @@ def _mock_github() -> GitHubClient:
                 json={"jobs": [{"id": 1010, "name": "test", "conclusion": "failure"}]},
             )
         if request.url.path.endswith("/actions/jobs/1010/logs"):
-            return httpx.Response(200, text="E   AssertionError: bad payment URL\n")
+            return httpx.Response(
+                200,
+                text="E   AssertionError: payment_client.py bad URL https://bad.invalid\n",
+            )
         if request.url.path.endswith("/actions/runs"):
             return httpx.Response(
                 200,
@@ -115,13 +118,13 @@ async def test_langgraph_completes_with_supported_and_refuted_hypotheses() -> No
             EvidenceEvaluationOutput(
                 falsifier_observed="no",
                 direct_proof_observed=True,
-                supporting_quote="+URL='https://bad.invalid'",
+                supporting_log_quote="+URL='https://bad.invalid'",
                 summary="Commit abc1234 changed URL to https://bad.invalid.",
             ),
             EvidenceEvaluationOutput(
                 falsifier_observed="yes",
                 direct_proof_observed=False,
-                supporting_quote=None,
+                refuting_quote='"conclusion": "failure"',
                 summary="Only one isolated failed run tied to abc1234 exists.",
             ),
             ReportDraftOutput(
@@ -179,7 +182,7 @@ async def test_langgraph_reports_inconclusive_when_evidence_insufficient() -> No
             EvidenceEvaluationOutput(
                 falsifier_observed="unclear",
                 direct_proof_observed=False,
-                supporting_quote=None,
+                supporting_log_quote=None,
                 summary="Diff did not conclusively explain timeout.",
             ),
             ReportDraftOutput(
@@ -235,7 +238,7 @@ async def test_langgraph_blocks_duplicate_tool_calls_and_enforces_budget() -> No
             EvidenceEvaluationOutput(
                 falsifier_observed="unclear",
                 direct_proof_observed=False,
-                supporting_quote=None,
+                supporting_log_quote=None,
                 summary="First call inconclusive.",
             ),
             ReportDraftOutput(
@@ -313,7 +316,8 @@ def test_investigation_api_endpoints_end_to_end(dev_settings: Settings) -> None:
         EvidenceEvaluationOutput(
             falsifier_observed="no",
             direct_proof_observed=True,
-            supporting_quote="+URL='https://bad.invalid'",
+            supporting_log_quote="E   AssertionError: payment_client.py bad URL https://bad.invalid",
+            supporting_diff_quote="+URL='https://bad.invalid'",
             summary="Diff changed URL to invalid host.",
         ),
         ReportDraftOutput(

@@ -127,7 +127,7 @@ def _standard_cycle() -> list[BaseModel]:
         EvidenceEvaluationOutput(
             falsifier_observed="no",
             direct_proof_observed=True,
-            supporting_quote="+URL='bad'",
+            supporting_log_quote="+URL='bad'",
             summary="Diff changed URL to bad.",
         ),
         ReportDraftOutput(

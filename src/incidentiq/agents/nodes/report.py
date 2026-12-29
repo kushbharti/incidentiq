@@ -3,16 +3,43 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from incidentiq.agents.budgets import estimate_token_cost_usd
 from incidentiq.agents.confidence import compute_outcome_and_confidence
+from incidentiq.agents.nodes.ledger import quote_exists_in_output
 from incidentiq.agents.state import AgentState, InvestigationReport, ReportDraftOutput
 from incidentiq.core.security import redact_secrets
 from incidentiq.integrations.llm.factory import StructuredLLMClient
 from incidentiq.prompts.reporting import REPORT_SYSTEM_PROMPT, build_report_user_prompt
 
 logger = logging.getLogger(__name__)
+
+_HUNK_FILE_RE = re.compile(r"^file:\s+(\S+)", re.MULTILINE)
+_HUNK_FUNC_RE = re.compile(
+    r"^@@[^@]+@@\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    re.MULTILINE,
+)
+
+
+def _extract_file_and_symbol(
+    ci_diff_hunks: list[str], verified_diff_quote: str | None
+) -> tuple[str | None, str | None]:
+    if not ci_diff_hunks or not verified_diff_quote:
+        return None, None
+    matched = next(
+        (h for h in ci_diff_hunks if quote_exists_in_output(verified_diff_quote, h)),
+        None,
+    )
+    if not matched:
+        return None, None
+    file_match = _HUNK_FILE_RE.search(matched)
+    func_match = _HUNK_FUNC_RE.search(matched)
+    return (
+        file_match.group(1) if file_match else None,
+        func_match.group(1) if func_match else None,
+    )
 
 
 def make_draft_report_node(llm: StructuredLLMClient) -> Any:
@@ -70,6 +97,46 @@ def make_draft_report_node(llm: StructuredLLMClient) -> Any:
             "\n".join(f"- {e.id} [{e.source}] {e.artifact}: {e.summary}" for e in evidence_log)
             or "No tool evidence collected."
         )
+        commit_sha = state.get("commit_sha") or (parsed.commit_sha if parsed else None) or ""
+        ci_diff_hunks = list(state.get("ci_diff_hunks", []))
+        ci_parts: list[str] = []
+        if state.get("ci_changed_files"):
+            ci_parts.append("Changed files: " + ", ".join(state.get("ci_changed_files", [])))
+        if state.get("ci_failure_lines"):
+            ci_parts.append("CI failure lines:\n" + "\n".join(state.get("ci_failure_lines", [])))
+        if ci_diff_hunks:
+            ci_parts.append("CI diff hunks:\n" + "\n\n".join(ci_diff_hunks))
+        verified_log_q = next(
+            (e.verified_log_quote for e in evidence_log if e.verified_log_quote), None
+        )
+        verified_diff_q = next(
+            (e.verified_diff_quote for e in evidence_log if e.verified_diff_quote), None
+        )
+        cited_file, cited_symbol = _extract_file_and_symbol(ci_diff_hunks, verified_diff_q)
+        if verified_log_q:
+            ci_parts.append(f"Verified failing log quote: {verified_log_q}")
+        if verified_diff_q:
+            ci_parts.append(f"Verified diff hunk quote: {verified_diff_q}")
+        ci_evidence_text = "\n\n".join(ci_parts)
+
+        def _ensure_citations(text: str) -> str:
+            """Guarantee completed CI reports cite SHA, file, symbol, log quote, and diff quote."""
+            if outcome != "completed" or not winner:
+                return text
+            additions: list[str] = []
+            if commit_sha and commit_sha[:7] not in text:
+                additions.append(f"commit {commit_sha}")
+            if cited_file and cited_file not in text:
+                additions.append(f"file {cited_file}")
+            if cited_symbol and cited_symbol not in text:
+                additions.append(f"symbol {cited_symbol}")
+            if verified_log_q and verified_log_q not in text:
+                additions.append(f'log: "{verified_log_q}"')
+            if verified_diff_q and verified_diff_q not in text:
+                additions.append(f'diff: "{verified_diff_q}"')
+            if not additions:
+                return text
+            return f"{text} Evidence: {'; '.join(additions)}."
 
         try:
             draft, used_tokens = await llm.generate_structured(
@@ -81,17 +148,25 @@ def make_draft_report_node(llm: StructuredLLMClient) -> Any:
                     hypotheses_text=hyp_text,
                     evidence_text=ev_text,
                     documentation_note=doc_note,
+                    commit_sha=commit_sha,
+                    ci_evidence_text=ci_evidence_text,
                 ),
                 response_model=ReportDraftOutput,
             )
             token_count += used_tokens
             cost += estimate_token_cost_usd(used_tokens)
             report = InvestigationReport(
-                summary=draft.summary,
+                summary=_ensure_citations(draft.summary),
                 outcome=outcome,
                 confidence=confidence,
                 proposed_root_cause=(
-                    draft.proposed_root_cause if outcome == "completed" and winner else None
+                    _ensure_citations(draft.proposed_root_cause)
+                    if outcome == "completed" and winner and draft.proposed_root_cause
+                    else (
+                        _ensure_citations(winner.claim)
+                        if outcome == "completed" and winner
+                        else None
+                    )
                 ),
                 timeline=draft.timeline,
                 evidence_items=evidence_log,
@@ -104,9 +179,11 @@ def make_draft_report_node(llm: StructuredLLMClient) -> Any:
         except Exception as exc:
             detail = redact_secrets(str(exc))[:200]
             logger.warning("Report drafting LLM call failed (%s): %s", type(exc).__name__, detail)
-            fallback_root = winner.claim if outcome == "completed" and winner else None
+            fallback_root = (
+                _ensure_citations(winner.claim) if outcome == "completed" and winner else None
+            )
             report = InvestigationReport(
-                summary=(
+                summary=_ensure_citations(
                     f"Investigation finished with outcome '{outcome}' "
                     f"(confidence: {confidence}) based on {len(evidence_log)} evidence item(s)."
                 ),

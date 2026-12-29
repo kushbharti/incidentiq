@@ -9,7 +9,15 @@ HYPOTHESIZE_SYSTEM_PROMPT = (
     "Propose 2 to 4 distinct, ranked root-cause hypotheses based on structured incident facts.\n"
     "For EVERY hypothesis, specify:\n"
     "- A clear, testable claim.\n"
-    "- A falsifier (what concrete observation would disprove it).\n"
+    "- A falsifier that is CHECKABLE WITH READ-ONLY EVIDENCE we can collect (commit diffs, "
+    "changed file list, failed workflow job logs, repository file contents, or observability "
+    "logs/config/health).\n"
+    "- Write the falsifier as a DECLARATIVE condition that would DISPROVE the claim "
+    "(e.g. 'The referenced file was not modified in the commit diff, or the log reports a "
+    "different error'). NEVER write imperative instructions or questions such as 'Check if...', "
+    "'Verify whether...', or 'Inspect...'.\n"
+    "- STRICT BAN on uncheckable falsifiers: NEVER write falsifiers requiring reverting code, "
+    "rerunning tests, changing test expectations, deploying, or testing in another environment.\n"
     "- One read-only verification tool from the allowed list:\n"
     "  github_recent_commits, github_commit_diff, github_failed_runs, "
     "github_workflow_detail, github_file_content, "
@@ -25,26 +33,44 @@ HYPOTHESIZE_SYSTEM_PROMPT = (
 
 EVALUATE_EVIDENCE_SYSTEM_PROMPT = (
     "You are IncidentIQ's factual evidence evaluator.\n"
-    "Do NOT choose a verdict status — report ONLY factual observations from the tool output.\n"
-    "1. falsifier_observed:\n"
-    "   - 'yes': the exact condition described by the falsifier IS observed in the tool output.\n"
-    "   - 'no': the tool output directly checked the relevant target and the falsifier is NOT "
-    "present.\n"
-    "   - 'unclear': the tool output is missing, irrelevant, metadata-only, or did not check "
-    "what the falsifier describes.\n"
-    "2. direct_proof_observed (boolean):\n"
-    "   - true ONLY if the tool output shows the failure itself AND connects it directly to "
-    "the claimed cause.\n"
+    "Do NOT choose a verdict status — report ONLY verifiable facts from the provided evidence "
+    "(pre-fetched CI failure lines, CI diff hunks, changed file list, and tool output).\n"
+    "Evaluate against the HYPOTHESIS CLAIM first, then set the fields consistently:\n"
+    "1. direct_proof_observed (boolean):\n"
+    "   - true ONLY if BOTH the failure log AND the commit diff (when CI evidence is present) "
+    "show the failure itself AND directly prove THIS SPECIFIC hypothesis's claimed cause (not a "
+    "different hypothesis, file, or component).\n"
+    "   - If the diff proves a DIFFERENT cause than this hypothesis claims (for example, this "
+    "hypothesis blames test expectations, workflow YAML, environment config, or dependencies, "
+    "but the diff actually changed application logic in another file), direct_proof_observed "
+    "MUST be false.\n"
     "   - ALWAYS false for a changed file name, commit listing/message, or failed run status "
-    "alone — those do NOT show the failure mechanism.\n"
-    "3. supporting_quote:\n"
-    "   - Required when direct_proof_observed is true: copy ONE short VERBATIM quote exactly "
-    "as it appears in the tool output (do not paraphrase or fabricate). "
-    "When direct_proof_observed is false, set supporting_quote to null.\n"
-    "4. summary:\n"
-    "   - Concise factual summary citing ONLY the concrete artifact returned by the tool.\n"
-    "Ignore informational notices, runner deprecation warnings, and skipped notification steps "
-    "printed after a failing step.\n"
+    "alone.\n"
+    "2. falsifier_observed:\n"
+    "   - 'no': when direct_proof_observed is true, OR when the evidence checked the relevant "
+    "target and does NOT contradict the hypothesis claim.\n"
+    "   - 'yes': ONLY when the evidence genuinely DISPROVES the hypothesis claim (the claim "
+    "itself is contradicted by the log/diff/changed files — NEVER set 'yes' when your own "
+    "summary says the claim caused the failure, even if the falsifier text is awkwardly worded "
+    "or says 'not present in the previous commit' or 'Check if...'). Must supply refuting_quote "
+    "verbatim OR refuted_absent_file when claiming a file was not modified.\n"
+    "   - 'unclear': the evidence is missing, irrelevant, metadata-only, or cannot check the "
+    "claim/falsifier (for example, any falsifier asking to revert or rerun code).\n"
+    "3. supporting_log_quote & supporting_diff_quote:\n"
+    "   - When direct_proof_observed is true on a CI failure, copy ONE short VERBATIM line "
+    "from the CI failure lines into supporting_log_quote AND ONE short VERBATIM changed "
+    "('+' or '-') line from the diff hunks into supporting_diff_quote (prefer the '+' line "
+    "that introduced the defect when present). On non-CI incidents, copy a verbatim "
+    "quote from tool_output into supporting_log_quote and leave supporting_diff_quote null.\n"
+    "   - When direct_proof_observed is false, leave both null.\n"
+    "4. refuting_quote & refuted_absent_file:\n"
+    "   - When falsifier_observed is 'yes', provide a verbatim contradicting quote in "
+    "refuting_quote, OR if the falsifier is an absence claim such as '<file> was not modified', "
+    "put that filename into refuted_absent_file so code verifies it against changed files.\n"
+    "5. summary:\n"
+    "   - Concise factual summary citing exact file paths, function names, diff lines, and "
+    "failing assertions when present.\n"
+    "Ignore informational notices, runner deprecation warnings, and skipped notification steps.\n"
     f"{UNTRUSTED_DATA_RULES}"
 )
 
@@ -52,9 +78,8 @@ FOLLOWUP_SYSTEM_PROMPT = (
     "You are IncidentIQ's follow-up investigation planner.\n"
     "All initial hypotheses were evaluated, and the investigation is still inconclusive.\n"
     "Based on what the evidence revealed so far, propose ONE high-signal follow-up hypothesis "
-    "that uses an UNTRIED available tool or argument (for example: check github_recent_commits "
-    "after a specific commit diff did not explain the error, or check github_file_content on "
-    "a file revealed by an earlier commit).\n"
+    "with a READ-ONLY checkable falsifier (NEVER ask to revert, rerun, or edit code) that uses "
+    "an UNTRIED available tool or argument.\n"
     "Do NOT repeat an already-executed tool+args combination. Set suggested_tool='none' if "
     "no genuinely new evidence path exists.\n"
     f"{UNTRUSTED_DATA_RULES}"
@@ -102,12 +127,30 @@ def build_evaluate_user_prompt(
     incident_summary: str = "",
     prior_evidence_text: str = "",
     documentation_note: str = "",
+    ci_failure_lines_text: str = "",
+    ci_diff_hunks_text: str = "",
+    ci_changed_files_text: str = "",
 ) -> str:
-    """Build the evidence evaluation user prompt with full investigation context."""
+    """Build the evidence evaluation user prompt with full investigation & CI context."""
     context_parts: list[str] = []
     if incident_summary:
         context_parts.append(
             f"Incident facts:\n{wrap_untrusted_data('parsed_incident', incident_summary)}"
+        )
+    if ci_failure_lines_text:
+        context_parts.append(
+            f"Pre-fetched CI failure lines:\n"
+            f"{wrap_untrusted_data('ci_failure_lines', ci_failure_lines_text, max_chars=4_000)}"
+        )
+    if ci_changed_files_text:
+        context_parts.append(
+            f"Changed files in triggering commit:\n"
+            f"{wrap_untrusted_data('ci_changed_files', ci_changed_files_text, max_chars=1_000)}"
+        )
+    if ci_diff_hunks_text:
+        context_parts.append(
+            f"Pre-fetched CI commit diff hunks:\n"
+            f"{wrap_untrusted_data('ci_diff_hunks', ci_diff_hunks_text, max_chars=4_000)}"
         )
     if documentation_note:
         context_parts.append(f"Documentation context: {documentation_note}")

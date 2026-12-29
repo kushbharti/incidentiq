@@ -51,6 +51,8 @@ class EvidenceItem(BaseModel):
     supports: list[str] = Field(default_factory=list)
     refutes: list[str] = Field(default_factory=list)
     excerpt_redacted: str | None = None
+    verified_log_quote: str | None = None
+    verified_diff_quote: str | None = None
     timestamp: datetime = Field(default_factory=lambda: datetime.now(tz=UTC))
 
 
@@ -142,12 +144,15 @@ class EvidenceEvaluationOutput(BaseModel):
 
     falsifier_observed: FalsifierObserved
     direct_proof_observed: bool = False
-    supporting_quote: str | None = Field(default=None, max_length=400)
+    supporting_log_quote: str | None = Field(default=None, max_length=400)
+    supporting_diff_quote: str | None = Field(default=None, max_length=400)
+    refuting_quote: str | None = Field(default=None, max_length=400)
+    refuted_absent_file: str | None = Field(default=None, max_length=200)
     summary: str = Field(min_length=1, max_length=800)
 
 
 class ReportDraftOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     summary: str = Field(min_length=1, max_length=1200)
     proposed_root_cause: str | None = Field(default=None, max_length=600)

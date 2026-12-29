@@ -122,7 +122,7 @@ async def test_corrective_rag_stops_after_max_rewrites_without_fabricating() -> 
             EvidenceEvaluationOutput(
                 falsifier_observed="unclear",
                 direct_proof_observed=False,
-                supporting_quote=None,
+                supporting_log_quote=None,
                 summary="unused",
             ),
         ]

@@ -66,7 +66,9 @@ class _DemoScriptedLLM:
         return self._responses.pop(0), 20
 
 
-def _failure_cycle(sha: str, claim: str, summary: str) -> list[Any]:
+def _failure_cycle(
+    sha: str, claim: str, summary: str, *, log_quote: str, diff_quote: str
+) -> list[Any]:
     return [
         HypothesizeOutput(
             hypotheses=[
@@ -81,7 +83,8 @@ def _failure_cycle(sha: str, claim: str, summary: str) -> list[Any]:
         EvidenceEvaluationOutput(
             falsifier_observed="no",
             direct_proof_observed=True,
-            supporting_quote="AssertionError: assert 110.0 == 90.0",
+            supporting_log_quote=log_quote,
+            supporting_diff_quote=diff_quote,
             summary=summary,
         ),
         ReportDraftOutput(
@@ -99,6 +102,16 @@ def test_demo_tests_a_through_e_and_secure_log_redirect() -> None:
 
     def github_handler(request: httpx.Request) -> httpx.Response:
         # Redirect target must NOT receive the GitHub Authorization header.
+        if request.url.path.endswith("/job-5002.txt"):
+            storage_auth_headers_seen.append(request.headers.get("Authorization"))
+            return httpx.Response(
+                200,
+                text=(
+                    "tests/test_app.py::test_create_item FAILED\n"
+                    "E   AssertionError: assert 200 == 201\n"
+                    "E    +  where 200 = create_item().status_code\n"
+                ),
+            )
         if request.url.host == "logs.githubusercontent.example":
             storage_auth_headers_seen.append(request.headers.get("Authorization"))
             return httpx.Response(
@@ -106,8 +119,53 @@ def test_demo_tests_a_through_e_and_secure_log_redirect() -> None:
                 text=(
                     "tests/test_app.py::test_calculate_endpoint_normal_and_discount FAILED\n"
                     "E   AssertionError: assert 110.0 == 90.0\n"
+                    "E    +  where 110.0 = calculate_total(100.0, 1, 10.0)\n"
                     "ghp_secretTokenMustBeRedacted123456\n"
                 ),
+            )
+        if request.url.path.endswith("/commits/aaa1111"):
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "aaa1111",
+                    "commit": {"message": "invert discount", "author": {"name": "dev"}},
+                    "files": [
+                        {
+                            "filename": "src/demo_shop/service.py",
+                            "status": "modified",
+                            "additions": 1,
+                            "deletions": 1,
+                            "changes": 2,
+                            "patch": (
+                                "@@ -10,3 +10,3 @@ def calculate_total(price, qty, discount):\n"
+                                "-    return round(subtotal - discount, 2)\n"
+                                "+    return round(subtotal + discount, 2)"
+                            ),
+                        }
+                    ],
+                },
+            )
+        if request.url.path.endswith("/commits/bbb2222"):
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "bbb2222",
+                    "commit": {"message": "status regression", "author": {"name": "dev"}},
+                    "files": [
+                        {
+                            "filename": "src/demo_shop/app.py",
+                            "status": "modified",
+                            "additions": 1,
+                            "deletions": 1,
+                            "changes": 2,
+                            "patch": (
+                                "@@ -20,3 +20,3 @@ def create_item(item):\n"
+                                "-    return JSONResponse(item, status_code=201)\n"
+                                "+    return JSONResponse(item, status_code=200)"
+                            ),
+                        }
+                    ],
+                },
             )
         if request.url.path.endswith("/commits"):
             return httpx.Response(
@@ -203,11 +261,15 @@ def test_demo_tests_a_through_e_and_secure_log_redirect() -> None:
             "aaa1111",
             "calculate_total added discount instead of subtracting it",
             "Pytest failed with AssertionError: assert 110.0 == 90.0",
+            log_quote="E   AssertionError: assert 110.0 == 90.0",
+            diff_quote="+    return round(subtotal + discount, 2)",
         )
         + _failure_cycle(
             "bbb2222",
             "POST /items regressed from 201 to 200",
             "Pytest failed with AssertionError on status code",
+            log_quote="E   AssertionError: assert 200 == 201",
+            diff_quote="+    return JSONResponse(item, status_code=200)",
         )
     )
     gh_client = GitHubClient(

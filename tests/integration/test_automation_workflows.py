@@ -63,7 +63,8 @@ def _happy_llm() -> _ScriptedLLM:
             EvidenceEvaluationOutput(
                 falsifier_observed="no",
                 direct_proof_observed=True,
-                supporting_quote="+TIMEOUT=0",
+                supporting_log_quote="E   AssertionError: bad config TIMEOUT=0",
+                supporting_diff_quote="+TIMEOUT=0",
                 summary="Commit diff introduced a breaking config change.",
             ),
             ReportDraftOutput(
