@@ -545,3 +545,199 @@ def test_report_draft_output_ignores_harmless_extra_llm_fields() -> None:
         }
     )
     assert parsed.summary == "Confirmed root cause."
+
+
+def test_e1_failure_line_related_to_target_diff_cannot_refute() -> None:
+    """A failure line related to target_file's diff hunk cannot refute that hypothesis."""
+    env_logs = [
+        "tests/test_settings.py::test_load_webhook_secret FAILED",
+        "E   KeyError: 'WEBHOOK_SIGNING_SECRET'",
+    ]
+    env_hunks = [
+        "file: src/app/settings.py (modified, +1/-1)\n"
+        "@@ -12,4 +12,4 @@ def get_webhook_secret() -> str:\n"
+        '-    return os.environ["PAYMENT_WEBHOOK_SECRET"]\n'
+        '+    return os.environ["WEBHOOK_SIGNING_SECRET"]'
+    ]
+    status, is_sup, is_ref, proof_ok, note = derive_hypothesis_verdict(
+        falsifier_observed="yes",
+        direct_proof_observed=False,
+        supporting_log_quote=None,
+        refuting_quote="E   KeyError: 'WEBHOOK_SIGNING_SECRET'",
+        tool_output="\n".join(env_logs),
+        target_file="src/app/settings.py",
+        ci_failure_lines=env_logs,
+        ci_diff_hunks=env_hunks,
+        ci_changed_files=["src/app/settings.py"],
+    )
+    assert (status, is_sup, is_ref, proof_ok) == ("inconclusive", False, False, False)
+    assert note is not None and "cannot refute" in note.lower()
+
+    # The modified diff line itself also cannot refute its own target_file hypothesis.
+    status2, _, is_ref2, _, _ = derive_hypothesis_verdict(
+        falsifier_observed="yes",
+        direct_proof_observed=False,
+        supporting_log_quote=None,
+        refuting_quote='+    return os.environ["WEBHOOK_SIGNING_SECRET"]',
+        tool_output=env_hunks[0],
+        target_file="src/app/settings.py",
+        ci_failure_lines=env_logs,
+        ci_diff_hunks=env_hunks,
+        ci_changed_files=["src/app/settings.py"],
+    )
+    assert (status2, is_ref2) == ("inconclusive", False)
+
+
+async def test_llm_api_errors_402_429_timeout_end_as_failed_with_reason() -> None:
+    """HTTP 402, 429, and timeout errors must end as outcome='failed', never 'inconclusive'."""
+    import httpx
+
+    from incidentiq.agents.graph import build_investigation_graph
+    from incidentiq.agents.tools import ReadOnlyToolExecutor
+    from incidentiq.integrations.github.client import GitHubClient
+
+    sha = "abc1234567890"
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/actions/runs/55"):
+            return httpx.Response(
+                200,
+                json={"id": 55, "name": "CI", "conclusion": "failure", "head_sha": sha},
+            )
+        if path.endswith("/actions/runs/55/jobs"):
+            return httpx.Response(
+                200,
+                json={"jobs": [{"id": 550, "name": "test", "conclusion": "failure"}]},
+            )
+        if path.endswith("/actions/jobs/550/logs"):
+            return httpx.Response(200, text="E   AssertionError: assert 1 == 2\n")
+        if path.endswith(f"/commits/{sha}"):
+            return httpx.Response(
+                200,
+                json={
+                    "sha": sha,
+                    "commit": {"message": "change"},
+                    "files": [
+                        {
+                            "filename": "src/a.py",
+                            "status": "modified",
+                            "patch": "-return 2\n+return 1",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    for label, exc in (
+        (
+            "402",
+            httpx.HTTPStatusError(
+                "402 Payment Required",
+                request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"),
+                response=httpx.Response(402),
+            ),
+        ),
+        (
+            "429",
+            httpx.HTTPStatusError(
+                "429 Too Many Requests",
+                request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"),
+                response=httpx.Response(429),
+            ),
+        ),
+        ("timeout", httpx.ReadTimeout("timed out after 60s")),
+    ):
+
+        class _FailingLLM:
+            def __init__(self, error: Exception) -> None:
+                self._error = error
+
+            async def generate_structured(
+                self, *, system_prompt: str, user_prompt: str, response_model: object
+            ) -> tuple[object, int]:
+                raise self._error
+
+        graph = build_investigation_graph(
+            llm=_FailingLLM(exc),  # type: ignore[arg-type]
+            tool_executor=ReadOnlyToolExecutor(
+                github_client=GitHubClient(transport=httpx.MockTransport(gh_handler))
+            ),
+        )
+        state = await graph.ainvoke(
+            {
+                "incident_id": f"err-{label}",
+                "investigation_id": f"err-{label}",
+                "service": "acme/api",
+                "repo": "acme/api",
+                "commit_sha": sha,
+                "run_id": "55",
+                "raw_log": "workflow=CI\nconclusion=failure\nrun_id=55",
+                "fallback_error_message": "CI failed",
+            }
+        )
+        assert state["outcome"] == "failed", f"{label} should fail, got {state['outcome']}"
+        assert state["confidence"] == "none"
+        report = state["report_draft"]
+        assert report is not None
+        assert report.outcome == "failed"
+        assert report.proposed_root_cause is None
+        assert label in report.summary or "timed out" in report.summary.lower()
+
+
+async def test_update_ledger_llm_error_sets_error_info_and_fails_report() -> None:
+    """When update_ledger hits an LLM API error, decide & draft_report end as 'failed'."""
+    h1 = HypothesisItem(
+        id="H1",
+        rank=1,
+        claim="Change in src/shop/service.py broke calculate_total",
+        falsifier="Diff did not alter calculate_total",
+        target_file="src/shop/service.py",
+        suggested_tool="github_commit_diff",
+        status="open",
+    )
+
+    class _ErrLLM:
+        async def generate_structured(
+            self, *, system_prompt: str, user_prompt: str, response_model: object
+        ) -> tuple[EvidenceEvaluationOutput, int]:
+            raise RuntimeError("429 Too Many Requests")
+
+    upd = await make_update_ledger_node(_ErrLLM())(  # type: ignore[arg-type]
+        {
+            "hypotheses": [h1],
+            "evidence_log": [],
+            "last_tool_result": ToolResultPayload(
+                hypothesis_id="H1",
+                tool_name="github_commit_diff",
+                source="github",
+                artifact="github:org/shop@abc1234",
+                ok=True,
+                content="diff text",
+            ),
+        }
+    )
+    assert "429 Too Many Requests" in upd["error_info"]
+
+    dec = await make_decide_node(InvestigationBudget())(
+        {
+            "hypotheses": upd["hypotheses"],
+            "evidence_log": [],
+            "error_info": upd["error_info"],
+        }
+    )
+    assert dec["outcome"] == "failed"
+    assert dec["needs_followup"] is False
+
+    rep = await make_draft_report_node(_ErrLLM())(  # type: ignore[arg-type]
+        {
+            "hypotheses": upd["hypotheses"],
+            "evidence_log": [
+                EvidenceItem(id="E1", source="github", artifact="logs", summary="pre-fetched")
+            ],
+            "error_info": upd["error_info"],
+        }
+    )
+    assert rep["outcome"] == "failed"
+    assert rep["report_draft"].outcome == "failed"
+    assert "429 Too Many Requests" in rep["report_draft"].summary

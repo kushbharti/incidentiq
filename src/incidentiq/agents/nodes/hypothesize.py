@@ -200,14 +200,18 @@ def make_followup_node(llm: StructuredLLMClient) -> Any:
             token_count += used_tokens
             cost += estimate_token_cost_usd(used_tokens)
         except Exception as exc:
-            logger.warning("Follow-up LLM call failed (%s)", type(exc).__name__)
-            trace.append(f"followup: skipped ({type(exc).__name__})")
+            detail = redact_secrets(str(exc))[:200]
+            logger.warning("Follow-up LLM call failed (%s): %s", type(exc).__name__, detail)
+            prev_err = state.get("error_info")
+            msg = f"Follow-up planning failed ({type(exc).__name__}): {detail}"
+            trace.append(f"followup: failed ({type(exc).__name__})")
             return {
                 "followup_done": True,
                 "needs_followup": False,
                 "active_hypothesis_id": None,
                 "token_count": token_count,
                 "estimated_cost_usd": round(cost, 6),
+                "error_info": f"{prev_err}; {msg}" if prev_err else msg,
                 "trace_events": trace,
             }
 

@@ -78,13 +78,15 @@ def make_draft_report_node(llm: StructuredLLMClient) -> Any:
             merged_winner_id=state.get("same_cause_winner_id"),
         )
         ci_missing_reason = state.get("ci_logs_missing_reason")
-        if ci_missing_reason:
+        error_info = state.get("error_info")
+        if error_info:
+            outcome = "failed"
+            confidence = "none"
+            winner = None
+        elif ci_missing_reason:
             outcome = "inconclusive"
             confidence = "none"
             winner = None
-        elif state.get("error_info") and not hypotheses and not evidence_log:
-            outcome = "failed"
-            confidence = "none"
 
         refuted = [f"{h.id}: {h.claim}" for h in hypotheses if h.status == "refuted"]
         open_or_inc = [
@@ -172,6 +174,34 @@ def make_draft_report_node(llm: StructuredLLMClient) -> Any:
                 result_text = f"{result_text} {tests_unchanged_note}"
             return result_text
 
+        # When an upstream LLM API error already failed the run, return a deterministic failed
+        # report with the exact reason instead of making another failing API call.
+        if error_info:
+            report = InvestigationReport(
+                summary=f"Investigation failed due to LLM API error: {error_info}",
+                outcome="failed",
+                confidence="none",
+                proposed_root_cause=None,
+                timeline=[],
+                evidence_items=evidence_log,
+                refuted_hypotheses=refuted,
+                open_hypotheses=open_or_inc,
+                documentation_note=doc_note,
+                suggested_next_step=(
+                    "Resolve the LLM API error (credits, rate limit, or timeout) and rerun."
+                ),
+                limitations=default_limitations,
+            )
+            trace.append(f"draft_report: outcome={report.outcome}, confidence={report.confidence}")
+            return {
+                "outcome": report.outcome,
+                "confidence": report.confidence,
+                "report_draft": report,
+                "token_count": token_count,
+                "estimated_cost_usd": round(cost, 6),
+                "trace_events": trace,
+            }
+
         try:
             draft, used_tokens = await llm.generate_structured(
                 system_prompt=REPORT_SYSTEM_PROMPT,
@@ -213,24 +243,23 @@ def make_draft_report_node(llm: StructuredLLMClient) -> Any:
         except Exception as exc:
             detail = redact_secrets(str(exc))[:200]
             logger.warning("Report drafting LLM call failed (%s): %s", type(exc).__name__, detail)
-            fallback_root = (
-                _ensure_citations(winner.claim) if outcome == "completed" and winner else None
-            )
+            outcome = "failed"
+            confidence = "none"
+            winner = None
             report = InvestigationReport(
-                summary=_ensure_citations(
-                    f"Investigation finished with outcome '{outcome}' "
-                    f"(confidence: {confidence}) based on {len(evidence_log)} evidence item(s)."
+                summary=(
+                    f"Investigation failed during report drafting ({type(exc).__name__}): {detail}"
                 ),
-                outcome=outcome,
-                confidence=confidence,
-                proposed_root_cause=fallback_root,
+                outcome="failed",
+                confidence="none",
+                proposed_root_cause=None,
                 timeline=[],
                 evidence_items=evidence_log,
                 refuted_hypotheses=refuted,
                 open_hypotheses=open_or_inc,
                 documentation_note=doc_note,
                 suggested_next_step=(
-                    "Review collected evidence and manually inspect logs/commits."
+                    "Resolve the LLM API error (credits, rate limit, or timeout) and rerun."
                 ),
                 limitations=[
                     *default_limitations,

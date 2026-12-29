@@ -22,6 +22,7 @@ from incidentiq.agents.state import (
     HypothesisStatus,
     SameCauseOutput,
 )
+from incidentiq.core.security import redact_secrets
 from incidentiq.integrations.llm.factory import StructuredLLMClient
 from incidentiq.prompts.hypotheses import (
     EVALUATE_EVIDENCE_SYSTEM_PROMPT,
@@ -399,15 +400,52 @@ def derive_hypothesis_verdict(
     if falsifier_observed == "yes":
         absence_verified = is_file_absent_in_changes(refuted_absent_file, changed_files)
         ref_quote_ok = quote_exists_in_output(refuting_quote, combined_corpus)
-        if absence_verified or ref_quote_ok:
-            return "refuted", False, True, False, None
-        return (
-            "inconclusive",
-            False,
-            False,
-            False,
-            "Claimed refutation rejected — no verified contradicting quote or absent-file proof.",
-        )
+        if not absence_verified and not ref_quote_ok:
+            return (
+                "inconclusive",
+                False,
+                False,
+                False,
+                "Claimed refutation rejected — no verified contradicting quote or "
+                "absent-file proof.",
+            )
+        # In CI mode, a failure line or diff line belonging to the hypothesis's own modified
+        # target_file diff hunk cannot be used to refute that hypothesis.
+        if is_ci_mode and not absence_verified and ref_quote_ok and refuting_quote is not None:
+            resolved_target = _resolve_changed_file(target_file, changed_files)
+            if resolved_target is not None:
+                resolved_norm = _normalize_repo_path(resolved_target)
+                target_hunks = [
+                    h
+                    for h in diff_hunks
+                    if (m := _HUNK_HEADER_FILE_RE.search(h))
+                    and _normalize_repo_path(m.group(1)) == resolved_norm
+                ]
+                if target_hunks:
+                    quoted_from_target_hunk = any(
+                        quote_exists_in_output(refuting_quote, h) for h in target_hunks
+                    )
+                    quoted_from_log = quote_exists_in_output(refuting_quote, log_corpus)
+                    related_to_target = quoted_from_log and any(
+                        quotes_are_related(
+                            log_quote=refuting_quote,
+                            diff_quote=h,
+                            ci_failure_lines=[refuting_quote],
+                            ci_diff_hunks=[h],
+                            ci_changed_files=[resolved_target],
+                        )
+                        for h in target_hunks
+                    )
+                    if quoted_from_target_hunk or related_to_target:
+                        return (
+                            "inconclusive",
+                            False,
+                            False,
+                            False,
+                            f"Claimed refutation rejected — quoted line relates to target_file "
+                            f"'{resolved_target}' diff hunk and cannot refute it.",
+                        )
+        return "refuted", False, True, False, None
 
     if falsifier_observed == "no" and direct_proof_observed:
         if is_ci_mode:
@@ -545,7 +583,12 @@ def make_update_ledger_node(llm: StructuredLLMClient) -> Any:
             token_count += used_tokens
             cost += estimate_token_cost_usd(used_tokens)
         except Exception as exc:
-            logger.warning("Evidence evaluation LLM call failed: %s", type(exc).__name__)
+            detail = redact_secrets(str(exc))[:200]
+            logger.warning(
+                "Evidence evaluation LLM call failed (%s): %s", type(exc).__name__, detail
+            )
+            prev_err = state.get("error_info")
+            msg = f"Evidence evaluation failed ({type(exc).__name__}): {detail}"
             target.status = "inconclusive"
             trace.append(f"update_ledger: evaluation failed ({type(exc).__name__})")
             return {
@@ -553,6 +596,7 @@ def make_update_ledger_node(llm: StructuredLLMClient) -> Any:
                 "iteration_count": iteration,
                 "token_count": token_count,
                 "estimated_cost_usd": round(cost, 6),
+                "error_info": f"{prev_err}; {msg}" if prev_err else msg,
                 "trace_events": trace,
             }
 
@@ -633,6 +677,16 @@ def make_decide_node(
         same_cause_winner_id = state.get("same_cause_winner_id")
         same_cause_note = state.get("same_cause_note")
 
+        if state.get("error_info"):
+            trace.append("decide: stopping due to LLM API error")
+            return {
+                "active_hypothesis_id": None,
+                "needs_followup": False,
+                "outcome": "failed",
+                "confidence": "none",
+                "trace_events": trace,
+            }
+
         exhausted = state.get("budget_exhausted_reason") or check_budget_exhausted(state, budget)
         if exhausted is not None:
             trace.append(f"decide: stopping ({exhausted})")
@@ -706,8 +760,23 @@ def make_decide_node(
                             f"decide: tied hypotheses in {shared_file} are distinct causes"
                         )
                 except Exception as exc:
-                    logger.warning("Same-cause check LLM call failed: %s", type(exc).__name__)
-                    trace.append(f"decide: same-cause check skipped ({type(exc).__name__})")
+                    detail = redact_secrets(str(exc))[:200]
+                    logger.warning(
+                        "Same-cause check LLM call failed (%s): %s", type(exc).__name__, detail
+                    )
+                    prev_err = state.get("error_info")
+                    msg = f"Same-cause check failed ({type(exc).__name__}): {detail}"
+                    trace.append(f"decide: same-cause check failed ({type(exc).__name__})")
+                    return {
+                        "active_hypothesis_id": None,
+                        "needs_followup": False,
+                        "token_count": token_count,
+                        "estimated_cost_usd": round(cost, 6),
+                        "error_info": f"{prev_err}; {msg}" if prev_err else msg,
+                        "outcome": "failed",
+                        "confidence": "none",
+                        "trace_events": trace,
+                    }
 
         outcome, confidence, winner = compute_outcome_and_confidence(
             hypotheses,

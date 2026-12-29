@@ -29,7 +29,7 @@ def route_after_ci_evidence(state: AgentState) -> Literal["hypothesize", "draft_
 
 def route_after_decide(state: AgentState) -> Literal["verify", "followup", "draft_report"]:
     """Continue open hypotheses, attempt a single follow-up pivot, or draft final report."""
-    if state.get("budget_exhausted_reason"):
+    if state.get("error_info") or state.get("budget_exhausted_reason"):
         return "draft_report"
 
     hypotheses = state.get("hypotheses", [])
