@@ -71,6 +71,18 @@ def _mock_github() -> GitHubClient:
                     ],
                 },
             )
+        if request.url.path.endswith("/actions/runs/10"):
+            return httpx.Response(
+                200,
+                json={"id": 10, "name": "CI", "conclusion": "failure", "head_sha": "abc1234"},
+            )
+        if request.url.path.endswith("/actions/runs/10/jobs"):
+            return httpx.Response(
+                200,
+                json={"jobs": [{"id": 1010, "name": "test", "conclusion": "failure"}]},
+            )
+        if request.url.path.endswith("/actions/jobs/1010/logs"):
+            return httpx.Response(200, text="E   AssertionError: bad payment URL\n")
         if request.url.path.endswith("/actions/runs"):
             return httpx.Response(
                 200,
@@ -341,7 +353,9 @@ def test_investigation_api_endpoints_end_to_end(dev_settings: Settings) -> None:
         data = run.json()
         assert data["outcome"] == "completed"
         assert data["confidence"] == "low"
-        assert data["report"]["evidence_items"][0]["artifact"] == "github:acme/shop@abc1234"
+        artifacts = [item["artifact"] for item in data["report"]["evidence_items"]]
+        assert "github:acme/shop/actions/runs/10/logs" in artifacts
+        assert "github:acme/shop@abc1234" in artifacts
 
         fetched = client.get(f"/api/v1/investigations/{data['investigation_id']}")
         assert fetched.status_code == 200

@@ -8,6 +8,7 @@ from langgraph.graph import END, StateGraph
 
 from incidentiq.agents.budgets import InvestigationBudget
 from incidentiq.agents.nodes.approval import approval_gate_node, make_publish_node
+from incidentiq.agents.nodes.ci_evidence import make_fetch_ci_evidence_node
 from incidentiq.agents.nodes.hypothesize import make_followup_node, make_hypothesize_node
 from incidentiq.agents.nodes.ledger import make_decide_node, make_update_ledger_node
 from incidentiq.agents.nodes.report import make_draft_report_node
@@ -20,6 +21,7 @@ from incidentiq.agents.nodes.triage import ingest_node, triage_node
 from incidentiq.agents.nodes.verify import make_verify_node
 from incidentiq.agents.routing import (
     route_after_approval_gate,
+    route_after_ci_evidence,
     route_after_decide,
     route_after_followup,
     route_after_grade,
@@ -75,6 +77,7 @@ def build_investigation_graph(
         "rewrite_query",
         make_rewrite_query_node(llm, use_llm_rewriter=rag_use_llm_grader),
     )
+    graph.add_node("fetch_ci_evidence", make_fetch_ci_evidence_node(tool_executor))
     graph.add_node("hypothesize", make_hypothesize_node(llm))
     graph.add_node("followup", make_followup_node(llm))
     graph.add_node("verify", make_verify_node(tool_executor, active_budget))
@@ -89,9 +92,14 @@ def build_investigation_graph(
     graph.add_conditional_edges(
         "grade_docs",
         _grade_router,
-        {"rewrite_query": "rewrite_query", "hypothesize": "hypothesize"},
+        {"rewrite_query": "rewrite_query", "fetch_ci_evidence": "fetch_ci_evidence"},
     )
     graph.add_edge("rewrite_query", "retrieve")
+    graph.add_conditional_edges(
+        "fetch_ci_evidence",
+        route_after_ci_evidence,
+        {"hypothesize": "hypothesize", "draft_report": "draft_report"},
+    )
     graph.add_edge("hypothesize", "verify")
     graph.add_edge("verify", "update_ledger")
     graph.add_edge("update_ledger", "decide")

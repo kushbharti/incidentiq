@@ -33,7 +33,12 @@ def make_draft_report_node(llm: StructuredLLMClient) -> Any:
             evidence_log,
             budget_exhausted=bool(budget_reason),
         )
-        if state.get("error_info") and not hypotheses and not evidence_log:
+        ci_missing_reason = state.get("ci_logs_missing_reason")
+        if ci_missing_reason:
+            outcome = "inconclusive"
+            confidence = "none"
+            winner = None
+        elif state.get("error_info") and not hypotheses and not evidence_log:
             outcome = "failed"
             confidence = "none"
 
@@ -44,6 +49,8 @@ def make_draft_report_node(llm: StructuredLLMClient) -> Any:
             if h.status in {"open", "inconclusive"}
         ]
         default_limitations: list[str] = []
+        if ci_missing_reason:
+            default_limitations.append(ci_missing_reason)
         if budget_reason:
             default_limitations.append(budget_reason)
         if state.get("error_info"):

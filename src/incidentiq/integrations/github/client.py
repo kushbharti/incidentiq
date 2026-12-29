@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 MAX_FILE_DIFFS = 25
 MAX_FILE_CONTENT_CHARS = 32_000
-MAX_JOB_LOG_DOWNLOAD_BYTES = 524_288
+MAX_JOB_LOG_DOWNLOAD_BYTES = 1_048_576
 MAX_JOB_LOG_EXCERPT_CHARS = 6_000
 
 
@@ -441,7 +441,12 @@ class GitHubClient:
         if response.status_code >= 400:
             self._handle_error_response(response, context=context)
 
-        raw_bytes = response.content[:MAX_JOB_LOG_DOWNLOAD_BYTES]
+        raw_bytes = response.content
+        if len(raw_bytes) > MAX_JOB_LOG_DOWNLOAD_BYTES:
+            # Keep both head (install/setup failures) and tail (late test failures) bounded.
+            head_cap = MAX_JOB_LOG_DOWNLOAD_BYTES // 4
+            tail_cap = MAX_JOB_LOG_DOWNLOAD_BYTES - head_cap
+            raw_bytes = raw_bytes[:head_cap] + b"\n...[log truncated]...\n" + raw_bytes[-tail_cap:]
         decoded = raw_bytes.decode("utf-8", errors="replace")
         redacted = redact_secrets(decoded)
         return _extract_failure_log_excerpt(redacted, max_chars=max_chars)

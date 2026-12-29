@@ -27,6 +27,11 @@ class ReadOnlyToolExecutor:
         self._obs = ObservabilityTools(mcp_client) if mcp_client is not None else None
         self._mcp_client = mcp_client
 
+    @property
+    def github_client(self) -> GitHubClient | None:
+        """Expose the configured read-only GitHub client for deterministic pre-hypothesis fetch."""
+        return self._github
+
     async def execute(
         self,
         *,

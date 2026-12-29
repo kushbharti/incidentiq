@@ -67,6 +67,7 @@ def build_hypothesize_user_prompt(
     raw_log_excerpt: str,
     retrieved_docs_text: str,
     tool_availability_note: str = "",
+    ci_evidence_text: str = "",
 ) -> str:
     """Build the hypothesis generation user prompt with framed untrusted data."""
     avail_block = (
@@ -74,11 +75,18 @@ def build_hypothesize_user_prompt(
         if tool_availability_note
         else ""
     )
+    ci_block = (
+        f"\n\nPre-fetched CI evidence (failure lines & diff hunks):\n"
+        f"{wrap_untrusted_data('ci_evidence', ci_evidence_text, max_chars=5_000)}"
+        if ci_evidence_text
+        else ""
+    )
     return (
         "Analyze this incident and propose 2-4 ranked hypotheses with falsifiers.\n\n"
         f"Structured incident facts:\n{wrap_untrusted_data('parsed_incident', parsed_summary)}\n\n"
         f"Raw log excerpt:\n{wrap_untrusted_data('raw_log', raw_log_excerpt, max_chars=4_000)}\n\n"
         f"Retrieved docs:\n{wrap_untrusted_data('docs', retrieved_docs_text, max_chars=3_000)}"
+        f"{ci_block}"
         f"{avail_block}"
     )
 

@@ -185,6 +185,11 @@ class AgentState(TypedDict, total=False):
     estimated_cost_usd: float
     started_at_monotonic: float
     budget_exhausted_reason: str | None
+    ci_failure_lines: list[str]
+    ci_changed_files: list[str]
+    ci_diff_hunks: list[str]
+    ci_logs_missing_reason: str | None
+    ci_evidence_ready: bool
     followup_done: bool
     needs_followup: bool
     outcome: InvestigationOutcome

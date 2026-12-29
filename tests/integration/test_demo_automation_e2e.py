@@ -262,7 +262,8 @@ def test_demo_tests_a_through_e_and_secure_log_redirect() -> None:
         assert invs_b[0]["outcome"] == "completed"
         assert invs_b[0]["status"] == "awaiting_approval"
         # Authorization header was stripped on 302 redirect and secret inside log was redacted.
-        assert storage_auth_headers_seen == [None]
+        assert len(storage_auth_headers_seen) >= 1
+        assert all(hdr is None for hdr in storage_auth_headers_seen)
         assert "ghp_secretTokenMustBeRedacted" not in json.dumps(invs_b[0]["evidence_log"])
         assert "AssertionError" in json.dumps(invs_b[0]["evidence_log"])
 

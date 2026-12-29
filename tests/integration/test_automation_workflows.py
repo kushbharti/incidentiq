@@ -81,6 +81,18 @@ def _mock_github(status_code: int = 200) -> GitHubClient:
     def handler(request: httpx.Request) -> httpx.Response:
         if status_code >= 400:
             return httpx.Response(status_code, json={"message": "error"})
+        if request.url.path.endswith("/actions/runs/99887766"):
+            return httpx.Response(
+                200,
+                json={"id": 99887766, "name": "CI", "conclusion": "failure", "head_sha": "abc1234"},
+            )
+        if request.url.path.endswith("/actions/runs/99887766/jobs"):
+            return httpx.Response(
+                200,
+                json={"jobs": [{"id": 7711, "name": "test", "conclusion": "failure"}]},
+            )
+        if request.url.path.endswith("/actions/jobs/7711/logs"):
+            return httpx.Response(200, text="E   AssertionError: bad config TIMEOUT=0\n")
         if request.url.path.endswith("/commits/abc1234"):
             return httpx.Response(
                 200,

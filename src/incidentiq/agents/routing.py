@@ -11,12 +11,19 @@ def route_after_grade(
     state: AgentState,
     *,
     max_rewrites: int = 2,
-) -> Literal["rewrite_query", "hypothesize"]:
+) -> Literal["rewrite_query", "fetch_ci_evidence"]:
     """Retry retrieval on low relevance until max_rewrites is exhausted."""
     grade = state.get("retrieval_grade", "empty")
     rewrite_count = state.get("rewrite_count", 0)
     if grade == "low" and rewrite_count < max_rewrites:
         return "rewrite_query"
+    return "fetch_ci_evidence"
+
+
+def route_after_ci_evidence(state: AgentState) -> Literal["hypothesize", "draft_report"]:
+    """Abort to inconclusive report when required CI failure logs could not be retrieved."""
+    if state.get("ci_logs_missing_reason"):
+        return "draft_report"
     return "hypothesize"
 
 
