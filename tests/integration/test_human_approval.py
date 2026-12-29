@@ -119,6 +119,7 @@ def _standard_cycle() -> list[BaseModel]:
                 ProposedHypothesis(
                     claim="Commit abc1234 broke payment URL",
                     falsifier="Diff untouched",
+                    target_file="payment_client.py",
                     suggested_tool="github_commit_diff",
                     suggested_args={"sha": "abc1234"},
                 )

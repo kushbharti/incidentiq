@@ -55,6 +55,7 @@ def _happy_llm() -> _ScriptedLLM:
                     ProposedHypothesis(
                         claim="Recent commit broke CI",
                         falsifier="Commit diff has no code edits",
+                        target_file="app.py",
                         suggested_tool="github_commit_diff",
                         suggested_args={"sha": "abc1234"},
                     )
@@ -288,6 +289,7 @@ def test_workflow5_github_integration_failure_and_status_safety() -> None:
                         ProposedHypothesis(
                             claim="Commit caused crash",
                             falsifier="Diff empty",
+                            target_file="app.py",
                             suggested_tool="github_commit_diff",
                             suggested_args={"sha": "abc1234"},
                         )

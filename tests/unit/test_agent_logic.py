@@ -469,6 +469,7 @@ async def test_decide_and_followup_trigger_once_when_inconclusive() -> None:
                 ProposedHypothesis(
                     claim="An earlier commit modified dependency versions",
                     falsifier="Recent commits show no requirements changes",
+                    target_file="pyproject.toml",
                     suggested_tool="github_recent_commits",
                     suggested_args={"repo": "acme/shop"},
                 ),

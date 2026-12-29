@@ -59,6 +59,7 @@ async def test_corrective_rag_rewrites_bounded_and_cites_real_docs() -> None:
                     ProposedHypothesis(
                         claim="Misconfigured PAYMENT_API_URL",
                         falsifier="URL unchanged",
+                        target_file="none",
                         suggested_tool="none",
                     )
                 ]
@@ -115,6 +116,7 @@ async def test_corrective_rag_stops_after_max_rewrites_without_fabricating() -> 
                     ProposedHypothesis(
                         claim="Unknown cause",
                         falsifier="Check logs",
+                        target_file="none",
                         suggested_tool="none",
                     )
                 ]

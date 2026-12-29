@@ -20,11 +20,14 @@ from incidentiq.agents.state import (
     FalsifierObserved,
     HypothesisItem,
     HypothesisStatus,
+    SameCauseOutput,
 )
 from incidentiq.integrations.llm.factory import StructuredLLMClient
 from incidentiq.prompts.hypotheses import (
     EVALUATE_EVIDENCE_SYSTEM_PROMPT,
+    SAME_CAUSE_SYSTEM_PROMPT,
     build_evaluate_user_prompt,
+    build_same_cause_user_prompt,
 )
 
 logger = logging.getLogger(__name__)
@@ -251,6 +254,114 @@ def claim_matches_diff_files(
     return False
 
 
+_NO_TARGET_VALUES = frozenset({"", "none", "unknown", "n/a", "null"})
+
+
+def _normalize_repo_path(path: str) -> str:
+    norm = path.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lower()
+
+
+def _resolve_changed_file(target_file: str | None, ci_changed_files: list[str]) -> str | None:
+    """Resolve target_file to a unique path in ci_changed_files, or None if missing/ambiguous."""
+    if not target_file or not ci_changed_files:
+        return None
+    norm_target = _normalize_repo_path(target_file)
+    if norm_target in _NO_TARGET_VALUES:
+        return None
+    for changed in ci_changed_files:
+        if _normalize_repo_path(changed) == norm_target:
+            return changed
+    target_base = Path(norm_target).name
+    matches = [c for c in ci_changed_files if Path(_normalize_repo_path(c)).name == target_base]
+    return matches[0] if len(matches) == 1 else None
+
+
+def target_file_matches_diff_quote(
+    *,
+    target_file: str | None,
+    diff_quote: str,
+    ci_changed_files: list[str],
+    ci_diff_hunks: list[str],
+) -> tuple[bool, str | None]:
+    """Require target_file to be in ci_changed_files and match the hunk with diff_quote."""
+    if not ci_changed_files:
+        return False, "Claimed proof rejected — no changed files available to verify target_file."
+    resolved = _resolve_changed_file(target_file, ci_changed_files)
+    if resolved is None:
+        return (
+            False,
+            f"Claimed proof rejected — target_file '{target_file or 'none'}' is missing or not "
+            "in the commit's changed files.",
+        )
+    if not ci_diff_hunks:
+        return True, None
+    resolved_norm = _normalize_repo_path(resolved)
+    for hunk in ci_diff_hunks:
+        match = _HUNK_HEADER_FILE_RE.search(hunk)
+        if not match:
+            continue
+        if _normalize_repo_path(match.group(1)) == resolved_norm and quote_exists_in_output(
+            diff_quote, hunk
+        ):
+            return True, None
+    return (
+        False,
+        f"Claimed proof rejected — target_file '{resolved}' does not match the diff hunk "
+        "containing the verified diff quote.",
+    )
+
+
+def find_shared_file_and_hunk(
+    supported: list[HypothesisItem],
+    evidence_log: list[EvidenceItem],
+    ci_diff_hunks: list[str],
+    ci_changed_files: list[str],
+) -> tuple[str, str] | None:
+    """Return (shared_file, shared_hunk) if all supported hypotheses share file and diff hunk."""
+    if len(supported) < 2 or not ci_diff_hunks:
+        return None
+    evidence_by_id = {e.id: e for e in evidence_log}
+    shared_file: str | None = None
+    shared_hunk: str | None = None
+    for hyp in supported:
+        resolved = _resolve_changed_file(hyp.target_file, ci_changed_files)
+        if resolved is None:
+            return None
+        resolved_norm = _normalize_repo_path(resolved)
+        diff_quotes = [
+            evidence_by_id[eid].verified_diff_quote
+            for eid in hyp.supporting_evidence_ids
+            if eid in evidence_by_id and evidence_by_id[eid].verified_diff_quote
+        ]
+        if not diff_quotes:
+            return None
+        matched_hunk = next(
+            (
+                h
+                for h in ci_diff_hunks
+                if (
+                    (m := _HUNK_HEADER_FILE_RE.search(h))
+                    and _normalize_repo_path(m.group(1)) == resolved_norm
+                    and any(quote_exists_in_output(q, h) for q in diff_quotes)
+                )
+            ),
+            None,
+        )
+        if matched_hunk is None:
+            return None
+        if shared_file is None:
+            shared_file = resolved
+            shared_hunk = matched_hunk
+        elif _normalize_repo_path(shared_file) != resolved_norm or shared_hunk != matched_hunk:
+            return None
+    if shared_file is None or shared_hunk is None:
+        return None
+    return shared_file, shared_hunk
+
+
 def derive_hypothesis_verdict(
     *,
     falsifier_observed: FalsifierObserved,
@@ -261,6 +372,7 @@ def derive_hypothesis_verdict(
     refuted_absent_file: str | None = None,
     tool_output: str,
     claim: str = "",
+    target_file: str | None = None,
     ci_failure_lines: list[str] | None = None,
     ci_diff_hunks: list[str] | None = None,
     ci_changed_files: list[str] | None = None,
@@ -311,6 +423,14 @@ def derive_hypothesis_verdict(
                     "and a verified diff quote.",
                 )
             assert supporting_log_quote is not None and supporting_diff_quote is not None
+            tf_ok, tf_err = target_file_matches_diff_quote(
+                target_file=target_file,
+                diff_quote=supporting_diff_quote,
+                ci_changed_files=changed_files,
+                ci_diff_hunks=diff_hunks,
+            )
+            if not tf_ok:
+                return "inconclusive", False, False, False, tf_err
             if not quotes_are_related(
                 log_quote=supporting_log_quote,
                 diff_quote=supporting_diff_quote,
@@ -409,6 +529,7 @@ def make_update_ledger_node(llm: StructuredLLMClient) -> Any:
                     hypothesis_id=target.id,
                     claim=target.claim,
                     falsifier=target.falsifier,
+                    target_file=target.target_file,
                     tool_name=result.tool_name,
                     artifact=result.artifact,
                     tool_output=result.content,
@@ -446,6 +567,7 @@ def make_update_ledger_node(llm: StructuredLLMClient) -> Any:
                 refuted_absent_file=evaluation.refuted_absent_file,
                 tool_output=result.content,
                 claim=target.claim,
+                target_file=target.target_file,
                 ci_failure_lines=ci_failure_lines,
                 ci_diff_hunks=ci_diff_hunks,
                 ci_changed_files=ci_changed_files,
@@ -498,6 +620,7 @@ def make_decide_node(
     budget: InvestigationBudget,
     *,
     enable_followup: bool = False,
+    llm: StructuredLLMClient | None = None,
 ) -> Any:
     """Create the decide node checking budget limits and selecting the next open hypothesis."""
 
@@ -505,6 +628,10 @@ def make_decide_node(
         trace = list(state.get("trace_events", []))
         hypotheses = state.get("hypotheses", [])
         evidence_log = state.get("evidence_log", [])
+        token_count = state.get("token_count", 0)
+        cost = state.get("estimated_cost_usd", 0.0)
+        same_cause_winner_id = state.get("same_cause_winner_id")
+        same_cause_note = state.get("same_cause_note")
 
         exhausted = state.get("budget_exhausted_reason") or check_budget_exhausted(state, budget)
         if exhausted is not None:
@@ -529,10 +656,64 @@ def make_decide_node(
                 "trace_events": trace,
             }
 
+        # Before treating tied supported hypotheses as competing causes, check whether they
+        # share the exact same target_file and diff hunk and describe the same defect.
+        supported = [h for h in hypotheses if h.status == "supported"]
+        if len(supported) > 1 and llm is not None and same_cause_winner_id is None:
+            shared = find_shared_file_and_hunk(
+                supported,
+                evidence_log,
+                list(state.get("ci_diff_hunks", [])),
+                list(state.get("ci_changed_files", [])),
+            )
+            if shared is not None:
+                shared_file, shared_hunk = shared
+                hyp_text = "\n".join(
+                    f"- {h.id} (target_file={h.target_file}): {h.claim}" for h in supported
+                )
+                try:
+                    sc_out, used_tokens = await llm.generate_structured(
+                        system_prompt=SAME_CAUSE_SYSTEM_PROMPT,
+                        user_prompt=build_same_cause_user_prompt(
+                            shared_file=shared_file,
+                            shared_hunk=shared_hunk,
+                            hypotheses_text=hyp_text,
+                        ),
+                        response_model=SameCauseOutput,
+                    )
+                    token_count += used_tokens
+                    cost += estimate_token_cost_usd(used_tokens)
+                    if sc_out.same_cause:
+                        ranked = sorted(
+                            supported,
+                            key=lambda h: (
+                                len(h.supporting_evidence_ids) - len(h.refuting_evidence_ids),
+                                -h.rank,
+                            ),
+                            reverse=True,
+                        )
+                        same_cause_winner_id = ranked[0].id
+                        same_cause_note = (
+                            f"Merged {', '.join(h.id for h in supported)} as same defect in "
+                            f"{shared_file}: {sc_out.reason}"
+                        )
+                        trace.append(
+                            f"decide: same-cause merge in {shared_file} -> "
+                            f"winner={same_cause_winner_id}"
+                        )
+                    else:
+                        trace.append(
+                            f"decide: tied hypotheses in {shared_file} are distinct causes"
+                        )
+                except Exception as exc:
+                    logger.warning("Same-cause check LLM call failed: %s", type(exc).__name__)
+                    trace.append(f"decide: same-cause check skipped ({type(exc).__name__})")
+
         outcome, confidence, winner = compute_outcome_and_confidence(
             hypotheses,
             evidence_log,
             budget_exhausted=False,
+            merged_winner_id=same_cause_winner_id,
         )
         if (
             enable_followup
@@ -544,6 +725,10 @@ def make_decide_node(
             return {
                 "active_hypothesis_id": None,
                 "needs_followup": True,
+                "same_cause_winner_id": same_cause_winner_id,
+                "same_cause_note": same_cause_note,
+                "token_count": token_count,
+                "estimated_cost_usd": round(cost, 6),
                 "outcome": outcome,
                 "confidence": confidence,
                 "trace_events": trace,
@@ -556,6 +741,10 @@ def make_decide_node(
         return {
             "active_hypothesis_id": None,
             "needs_followup": False,
+            "same_cause_winner_id": same_cause_winner_id,
+            "same_cause_note": same_cause_note,
+            "token_count": token_count,
+            "estimated_cost_usd": round(cost, 6),
             "outcome": outcome,
             "confidence": confidence,
             "trace_events": trace,

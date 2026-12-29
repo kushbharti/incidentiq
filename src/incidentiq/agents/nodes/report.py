@@ -23,6 +23,22 @@ _HUNK_FUNC_RE = re.compile(
 )
 
 
+def _is_test_file(path: str) -> bool:
+    norm = path.strip().replace("\\", "/").lower()
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+    if any(seg in {"tests", "test", "__tests__", "spec"} for seg in parts[:-1]):
+        return True
+    name = parts[-1]
+    return (
+        name.startswith("test_")
+        or name.endswith(("_test.py", "_test.go", "_test.rs"))
+        or ".test." in name
+        or ".spec." in name
+    )
+
+
 def _extract_file_and_symbol(
     ci_diff_hunks: list[str], verified_diff_quote: str | None
 ) -> tuple[str | None, str | None]:
@@ -59,6 +75,7 @@ def make_draft_report_node(llm: StructuredLLMClient) -> Any:
             hypotheses,
             evidence_log,
             budget_exhausted=bool(budget_reason),
+            merged_winner_id=state.get("same_cause_winner_id"),
         )
         ci_missing_reason = state.get("ci_logs_missing_reason")
         if ci_missing_reason:
@@ -82,6 +99,22 @@ def make_draft_report_node(llm: StructuredLLMClient) -> Any:
             default_limitations.append(budget_reason)
         if state.get("error_info"):
             default_limitations.append(str(state["error_info"]))
+        ci_changed_files = list(state.get("ci_changed_files", []))
+        tests_unchanged_note: str | None = None
+        if (
+            outcome == "completed"
+            and winner is not None
+            and ci_changed_files
+            and not any(_is_test_file(f) for f in ci_changed_files)
+        ):
+            tests_unchanged_note = (
+                "Assumes the existing tests reflect intended behavior "
+                "(no test files were modified in this commit)."
+            )
+            default_limitations.append(tests_unchanged_note)
+        same_cause_note = state.get("same_cause_note")
+        if same_cause_note:
+            default_limitations.append(same_cause_note)
         if outcome == "inconclusive":
             default_limitations.append(
                 "Evidence was insufficient to confirm a single root cause reliably."
@@ -134,9 +167,10 @@ def make_draft_report_node(llm: StructuredLLMClient) -> Any:
                 additions.append(f'log: "{verified_log_q}"')
             if verified_diff_q and verified_diff_q not in text:
                 additions.append(f'diff: "{verified_diff_q}"')
-            if not additions:
-                return text
-            return f"{text} Evidence: {'; '.join(additions)}."
+            result_text = f"{text} Evidence: {'; '.join(additions)}." if additions else text
+            if tests_unchanged_note and "intended behavior" not in result_text.lower():
+                result_text = f"{result_text} {tests_unchanged_note}"
+            return result_text
 
         try:
             draft, used_tokens = await llm.generate_structured(

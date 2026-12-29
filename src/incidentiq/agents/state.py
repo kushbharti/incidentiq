@@ -65,6 +65,7 @@ class HypothesisItem(BaseModel):
     rank: int = Field(ge=1, le=10)
     claim: str = Field(min_length=1, max_length=500)
     falsifier: str = Field(min_length=1, max_length=500)
+    target_file: str | None = Field(default=None, max_length=260)
     suggested_tool: AllowedToolName = "none"
     suggested_args: dict[str, str] = Field(default_factory=dict)
     status: HypothesisStatus = "open"
@@ -127,8 +128,18 @@ class ProposedHypothesis(BaseModel):
 
     claim: str = Field(min_length=1, max_length=500)
     falsifier: str = Field(min_length=1, max_length=500)
+    target_file: str = Field(min_length=1, max_length=260)
     suggested_tool: AllowedToolName = "none"
     suggested_args: dict[str, str] = Field(default_factory=dict)
+
+
+class SameCauseOutput(BaseModel):
+    """Result of checking whether tied supported hypotheses describe the same defect."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    same_cause: bool
+    reason: str = Field(min_length=1, max_length=400)
 
 
 class HypothesizeOutput(BaseModel):
@@ -197,6 +208,8 @@ class AgentState(TypedDict, total=False):
     ci_evidence_ready: bool
     followup_done: bool
     needs_followup: bool
+    same_cause_winner_id: str | None
+    same_cause_note: str | None
     outcome: InvestigationOutcome
     confidence: ConfidenceLevel
     report_draft: InvestigationReport | None

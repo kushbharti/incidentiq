@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from incidentiq.agents.budgets import InvestigationBudget
 from incidentiq.agents.nodes.ledger import (
     derive_hypothesis_verdict,
+    find_shared_file_and_hunk,
     is_file_absent_in_changes,
+    make_decide_node,
     make_update_ledger_node,
+    target_file_matches_diff_quote,
 )
 from incidentiq.agents.nodes.report import make_draft_report_node
 from incidentiq.agents.state import (
@@ -13,8 +17,10 @@ from incidentiq.agents.state import (
     EvidenceItem,
     HypothesisItem,
     ReportDraftOutput,
+    SameCauseOutput,
     ToolResultPayload,
 )
+from incidentiq.prompts.hypotheses import FOLLOWUP_SYSTEM_PROMPT
 from incidentiq.schemas.incidents import ParsedIncident
 
 _CALC_FAILURE_LINES = [
@@ -100,6 +106,7 @@ def test_related_ci_log_and_diff_supports_hypothesis() -> None:
         supporting_log_quote="E   AssertionError: assert 110.0 == 90.0",
         supporting_diff_quote="+    return round(subtotal + discount, 2)",
         tool_output="\n".join(_CALC_DIFF_HUNKS),
+        target_file="src/shop/service.py",
         ci_failure_lines=_CALC_FAILURE_LINES,
         ci_diff_hunks=_CALC_DIFF_HUNKS,
         ci_changed_files=_CALC_CHANGED_FILES,
@@ -121,6 +128,7 @@ def test_related_dependency_ci_log_and_diff_supports_hypothesis() -> None:
         supporting_log_quote="ERROR: No matching distribution found for fastapi==999.999.999",
         supporting_diff_quote='+    "fastapi==999.999.999",',
         tool_output=dep_hunks[0],
+        target_file="pyproject.toml",
         ci_failure_lines=dep_logs,
         ci_diff_hunks=dep_hunks,
         ci_changed_files=["pyproject.toml"],
@@ -145,6 +153,7 @@ def test_unrelated_log_and_diff_must_not_be_supported() -> None:
         supporting_log_quote="E   KeyError: 'refresh_token'",
         supporting_diff_quote="+    return round(amount, 3)",
         tool_output=unrelated_hunks[0],
+        target_file="src/math/rounding.py",
         ci_failure_lines=unrelated_logs,
         ci_diff_hunks=unrelated_hunks,
         ci_changed_files=["src/math/rounding.py"],
@@ -214,6 +223,7 @@ async def test_update_ledger_passes_ci_context_on_every_hypothesis() -> None:
         rank=1,
         claim="calculate_total inverted the discount sign",
         falsifier="Diff of src/shop/service.py does not alter calculate_total",
+        target_file="src/shop/service.py",
         suggested_tool="github_commit_diff",
         status="open",
     )
@@ -317,6 +327,7 @@ def test_wrong_file_claim_cannot_reuse_another_files_diff_hunk() -> None:
         supporting_diff_quote="+    return round(subtotal + discount, 2)",
         tool_output="\n".join(_CALC_DIFF_HUNKS),
         claim="The test failures are due to incorrect test expectations in 'tests/test_app.py'.",
+        target_file="src/shop/service.py",
         ci_failure_lines=_CALC_FAILURE_LINES,
         ci_diff_hunks=_CALC_DIFF_HUNKS,
         ci_changed_files=_CALC_CHANGED_FILES,
@@ -332,11 +343,194 @@ def test_wrong_file_claim_cannot_reuse_another_files_diff_hunk() -> None:
         supporting_diff_quote="+    return round(subtotal + discount, 2)",
         tool_output="\n".join(_CALC_DIFF_HUNKS),
         claim="Change in 'src/shop/service.py' broke calculate_total.",
+        target_file="src/shop/service.py",
         ci_failure_lines=_CALC_FAILURE_LINES,
         ci_diff_hunks=_CALC_DIFF_HUNKS,
         ci_changed_files=_CALC_CHANGED_FILES,
     )
     assert (ok_status, ok_sup, ok_proof, ok_note) == ("supported", True, True, None)
+
+
+def test_target_file_must_be_in_changed_files_and_match_diff_quote() -> None:
+    ok_none, err_none = target_file_matches_diff_quote(
+        target_file="none",
+        diff_quote="+    return round(subtotal + discount, 2)",
+        ci_changed_files=_CALC_CHANGED_FILES,
+        ci_diff_hunks=_CALC_DIFF_HUNKS,
+    )
+    assert ok_none is False and err_none is not None
+
+    ok_missing, _ = target_file_matches_diff_quote(
+        target_file="tests/test_app.py",
+        diff_quote="+    return round(subtotal + discount, 2)",
+        ci_changed_files=_CALC_CHANGED_FILES,
+        ci_diff_hunks=_CALC_DIFF_HUNKS,
+    )
+    assert ok_missing is False
+
+    two_hunks = [
+        *_CALC_DIFF_HUNKS,
+        "file: README.md (modified, +1/-0)\n@@ -1,1 +1,2 @@\n+# Note",
+    ]
+    ok_wrong_hunk, _ = target_file_matches_diff_quote(
+        target_file="README.md",
+        diff_quote="+    return round(subtotal + discount, 2)",
+        ci_changed_files=["src/shop/service.py", "README.md"],
+        ci_diff_hunks=two_hunks,
+    )
+    assert ok_wrong_hunk is False
+
+    ok_exact, err_exact = target_file_matches_diff_quote(
+        target_file="src/shop/service.py",
+        diff_quote="+    return round(subtotal + discount, 2)",
+        ci_changed_files=["src/shop/service.py", "README.md"],
+        ci_diff_hunks=two_hunks,
+    )
+    assert (ok_exact, err_exact) == (True, None)
+
+
+async def test_decide_checks_same_cause_for_shared_file_and_hunk() -> None:
+    h1 = HypothesisItem(
+        id="H1",
+        rank=1,
+        claim="calculate_total added discount instead of subtracting",
+        falsifier="Diff does not touch calculate_total",
+        target_file="src/shop/service.py",
+        status="supported",
+        supporting_evidence_ids=["E1"],
+    )
+    h2 = HypothesisItem(
+        id="H2",
+        rank=2,
+        claim="Inverted discount formula caused calculate_total assertion failure",
+        falsifier="Diff leaves discount subtraction intact",
+        target_file="src/shop/service.py",
+        status="supported",
+        supporting_evidence_ids=["E2"],
+    )
+    e1 = EvidenceItem(
+        id="E1",
+        source="github",
+        artifact="github:org/shop@sha",
+        summary="matched",
+        supports=["H1"],
+        verified_log_quote="E   assert 110.0 == 90.0",
+        verified_diff_quote="+    return round(subtotal + discount, 2)",
+    )
+    e2 = EvidenceItem(
+        id="E2",
+        source="github",
+        artifact="github:org/shop@sha",
+        summary="matched",
+        supports=["H2"],
+        verified_log_quote="E   assert 125.0 == 75.0",
+        verified_diff_quote="+    return round(subtotal + discount, 2)",
+    )
+    assert find_shared_file_and_hunk([h1, h2], [e1, e2], _CALC_DIFF_HUNKS, _CALC_CHANGED_FILES)
+
+    class _SameLLM:
+        def __init__(self, same: bool) -> None:
+            self._same = same
+
+        async def generate_structured(
+            self, *, system_prompt: str, user_prompt: str, response_model: object
+        ) -> tuple[SameCauseOutput, int]:
+            return SameCauseOutput(same_cause=self._same, reason="Checked both claims."), 15
+
+    # Same cause -> collapses to H1 (completed)
+    merged = await make_decide_node(InvestigationBudget(), llm=_SameLLM(True))(  # type: ignore[arg-type]
+        {
+            "hypotheses": [h1, h2],
+            "evidence_log": [e1, e2],
+            "ci_diff_hunks": _CALC_DIFF_HUNKS,
+            "ci_changed_files": _CALC_CHANGED_FILES,
+        }
+    )
+    assert merged["outcome"] == "completed"
+    assert merged["same_cause_winner_id"] == "H1"
+
+    # Distinct causes -> stays conservative tie (inconclusive)
+    distinct = await make_decide_node(InvestigationBudget(), llm=_SameLLM(False))(  # type: ignore[arg-type]
+        {
+            "hypotheses": [h1, h2],
+            "evidence_log": [e1, e2],
+            "ci_diff_hunks": _CALC_DIFF_HUNKS,
+            "ci_changed_files": _CALC_CHANGED_FILES,
+        }
+    )
+    assert distinct["outcome"] == "inconclusive"
+    assert distinct["confidence"] == "low"
+
+
+async def test_report_notes_unchanged_tests_assumption() -> None:
+    class _StubReportLLM:
+        async def generate_structured(
+            self, *, system_prompt: str, user_prompt: str, response_model: object
+        ) -> tuple[ReportDraftOutput, int]:
+            return (
+                ReportDraftOutput(
+                    summary="Root cause confirmed in service.py.",
+                    proposed_root_cause="Discount sign inverted in calculate_total.",
+                    timeline=["CI failed"],
+                    suggested_next_step="Revert sign change.",
+                    limitations=[],
+                ),
+                20,
+            )
+
+    ev = EvidenceItem(
+        id="E1",
+        source="github",
+        artifact="github:org/shop@abc1234",
+        summary="matched",
+        supports=["H1"],
+        verified_log_quote="E   AssertionError: assert 110.0 == 90.0",
+        verified_diff_quote="+    return round(subtotal + discount, 2)",
+    )
+    h1 = HypothesisItem(
+        id="H1",
+        rank=1,
+        claim="Inverted discount sign in calculate_total",
+        falsifier="Diff untouched",
+        target_file="src/shop/service.py",
+        status="supported",
+        supporting_evidence_ids=["E1"],
+    )
+    node = make_draft_report_node(_StubReportLLM())  # type: ignore[arg-type]
+    out_unchanged = await node(
+        {
+            "commit_sha": "abc1234567890",
+            "ci_changed_files": ["src/shop/service.py"],
+            "ci_failure_lines": _CALC_FAILURE_LINES,
+            "ci_diff_hunks": _CALC_DIFF_HUNKS,
+            "hypotheses": [h1],
+            "evidence_log": [ev],
+        }
+    )
+    assert any(
+        "intended behavior" in lim.lower() for lim in out_unchanged["report_draft"].limitations
+    )
+    assert "intended behavior" in out_unchanged["report_draft"].summary.lower()
+
+    out_with_tests = await node(
+        {
+            "commit_sha": "abc1234567890",
+            "ci_changed_files": ["src/shop/service.py", "tests/test_app.py"],
+            "ci_failure_lines": _CALC_FAILURE_LINES,
+            "ci_diff_hunks": _CALC_DIFF_HUNKS,
+            "hypotheses": [h1],
+            "evidence_log": [ev],
+        }
+    )
+    assert not any(
+        "intended behavior" in lim.lower() for lim in out_with_tests["report_draft"].limitations
+    )
+
+
+def test_followup_prompt_requires_declarative_falsifiers_and_target_file() -> None:
+    assert "target_file" in FOLLOWUP_SYSTEM_PROMPT
+    assert "DECLARATIVE" in FOLLOWUP_SYSTEM_PROMPT
+    assert "Check if" in FOLLOWUP_SYSTEM_PROMPT
 
 
 def test_report_draft_output_ignores_harmless_extra_llm_fields() -> None:

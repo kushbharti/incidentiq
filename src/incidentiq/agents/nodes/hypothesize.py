@@ -138,6 +138,7 @@ def make_hypothesize_node(llm: StructuredLLMClient) -> Any:
                 rank=idx,
                 claim=item.claim,
                 falsifier=item.falsifier,
+                target_file=item.target_file,
                 suggested_tool=item.suggested_tool,
                 suggested_args=dict(item.suggested_args),
                 status="open",
@@ -173,8 +174,8 @@ def make_followup_node(llm: StructuredLLMClient) -> Any:
 
         hyp_text = (
             "\n".join(
-                f"- {h.id} [{h.status}] tool={h.suggested_tool} "
-                f"args={h.suggested_args} :: {h.claim}"
+                f"- {h.id} [{h.status}] target_file={h.target_file or 'none'} "
+                f"tool={h.suggested_tool} args={h.suggested_args} :: {h.claim}"
                 for h in hypotheses
             )
             or "None"
@@ -228,6 +229,7 @@ def make_followup_node(llm: StructuredLLMClient) -> Any:
                 rank=len(hypotheses) + 1,
                 claim=proposal.claim,
                 falsifier=proposal.falsifier,
+                target_file=proposal.target_file,
                 suggested_tool=proposal.suggested_tool,
                 suggested_args=dict(proposal.suggested_args),
                 status="open",

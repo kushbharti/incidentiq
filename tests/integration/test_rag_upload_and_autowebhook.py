@@ -124,6 +124,7 @@ def test_auto_investigate_webhook_archive_to_rag_and_global_audit(tmp_path: Path
                     ProposedHypothesis(
                         claim="Atlas cluster paused",
                         falsifier="Cluster active",
+                        target_file="none",
                         suggested_tool="none",
                     )
                 ]

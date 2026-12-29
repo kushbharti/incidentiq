@@ -104,12 +104,14 @@ async def test_langgraph_completes_with_supported_and_refuted_hypotheses() -> No
                     ProposedHypothesis(
                         claim="Commit abc1234 changed payment URL to invalid host",
                         falsifier="payment_client.py diff does not touch URL",
+                        target_file="payment_client.py",
                         suggested_tool="github_commit_diff",
                         suggested_args={"sha": "abc1234"},
                     ),
                     ProposedHypothesis(
                         claim="Unrelated CI outage caused timeout",
                         falsifier="Only this commit's run failed",
+                        target_file="none",
                         suggested_tool="github_failed_runs",
                         suggested_args={},
                     ),
@@ -174,6 +176,7 @@ async def test_langgraph_reports_inconclusive_when_evidence_insufficient() -> No
                     ProposedHypothesis(
                         claim="Recent commit broke config",
                         falsifier="Diff unrelated",
+                        target_file="payment_client.py",
                         suggested_tool="github_commit_diff",
                         suggested_args={"sha": "abc1234"},
                     ),
@@ -224,12 +227,14 @@ async def test_langgraph_blocks_duplicate_tool_calls_and_enforces_budget() -> No
                     ProposedHypothesis(
                         claim="Hypothesis 1",
                         falsifier="Check diff",
+                        target_file="payment_client.py",
                         suggested_tool="github_commit_diff",
                         suggested_args={"sha": "abc1234"},
                     ),
                     ProposedHypothesis(
                         claim="Hypothesis 2 repeats same tool call",
                         falsifier="Check same diff",
+                        target_file="payment_client.py",
                         suggested_tool="github_commit_diff",
                         suggested_args={"sha": "abc1234"},
                     ),
@@ -308,6 +313,7 @@ def test_investigation_api_endpoints_end_to_end(dev_settings: Settings) -> None:
                 ProposedHypothesis(
                     claim="Commit abc1234 changed URL",
                     falsifier="Diff untouched",
+                    target_file="payment_client.py",
                     suggested_tool="github_commit_diff",
                     suggested_args={"sha": "abc1234"},
                 )

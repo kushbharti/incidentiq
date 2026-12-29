@@ -82,7 +82,10 @@ def build_investigation_graph(
     graph.add_node("followup", make_followup_node(llm))
     graph.add_node("verify", make_verify_node(tool_executor, active_budget))
     graph.add_node("update_ledger", make_update_ledger_node(llm))
-    graph.add_node("decide", make_decide_node(active_budget, enable_followup=enable_followup))
+    graph.add_node(
+        "decide",
+        make_decide_node(active_budget, enable_followup=enable_followup, llm=llm),
+    )
     graph.add_node("draft_report", make_draft_report_node(llm))
 
     graph.set_entry_point("ingest")

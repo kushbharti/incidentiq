@@ -67,7 +67,13 @@ class _DemoScriptedLLM:
 
 
 def _failure_cycle(
-    sha: str, claim: str, summary: str, *, log_quote: str, diff_quote: str
+    sha: str,
+    claim: str,
+    summary: str,
+    *,
+    target_file: str,
+    log_quote: str,
+    diff_quote: str,
 ) -> list[Any]:
     return [
         HypothesizeOutput(
@@ -75,6 +81,7 @@ def _failure_cycle(
                 ProposedHypothesis(
                     claim=claim,
                     falsifier="Workflow logs show all tests passing",
+                    target_file=target_file,
                     suggested_tool="github_workflow_detail",
                     suggested_args={"repo": DEMO_REPO},
                 )
@@ -261,6 +268,7 @@ def test_demo_tests_a_through_e_and_secure_log_redirect() -> None:
             "aaa1111",
             "calculate_total added discount instead of subtracting it",
             "Pytest failed with AssertionError: assert 110.0 == 90.0",
+            target_file="src/demo_shop/service.py",
             log_quote="E   AssertionError: assert 110.0 == 90.0",
             diff_quote="+    return round(subtotal + discount, 2)",
         )
@@ -268,6 +276,7 @@ def test_demo_tests_a_through_e_and_secure_log_redirect() -> None:
             "bbb2222",
             "POST /items regressed from 201 to 200",
             "Pytest failed with AssertionError on status code",
+            target_file="src/demo_shop/app.py",
             log_quote="E   AssertionError: assert 200 == 201",
             diff_quote="+    return JSONResponse(item, status_code=200)",
         )

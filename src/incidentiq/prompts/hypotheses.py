@@ -16,6 +16,9 @@ HYPOTHESIZE_SYSTEM_PROMPT = (
     "(e.g. 'The referenced file was not modified in the commit diff, or the log reports a "
     "different error'). NEVER write imperative instructions or questions such as 'Check if...', "
     "'Verify whether...', or 'Inspect...'.\n"
+    "- target_file: the exact repo-relative file path this hypothesis blames "
+    "(for example 'src/pkg/module.py' or 'pyproject.toml'). Use 'none' ONLY when the "
+    "hypothesis does not blame any specific file.\n"
     "- STRICT BAN on uncheckable falsifiers: NEVER write falsifiers requiring reverting code, "
     "rerunning tests, changing test expectations, deploying, or testing in another environment.\n"
     "- One read-only verification tool from the allowed list:\n"
@@ -78,10 +81,25 @@ FOLLOWUP_SYSTEM_PROMPT = (
     "You are IncidentIQ's follow-up investigation planner.\n"
     "All initial hypotheses were evaluated, and the investigation is still inconclusive.\n"
     "Based on what the evidence revealed so far, propose ONE high-signal follow-up hypothesis "
-    "with a READ-ONLY checkable falsifier (NEVER ask to revert, rerun, or edit code) that uses "
-    "an UNTRIED available tool or argument.\n"
+    "that uses an UNTRIED available tool or argument.\n"
+    "- target_file: ALWAYS declare the exact repo-relative file path this hypothesis blames "
+    "(or 'none' only if no specific file applies).\n"
+    "- falsifier: write a READ-ONLY DECLARATIVE condition that would DISPROVE the claim "
+    "(e.g. 'The referenced file was not modified in the commit diff, or the log reports a "
+    "different error'). STRICT BAN on imperative instructions or questions such as "
+    "'Check if...', 'Verify whether...', 'Inspect...', or asking to revert, rerun, or edit code.\n"
     "Do NOT repeat an already-executed tool+args combination. Set suggested_tool='none' if "
     "no genuinely new evidence path exists.\n"
+    f"{UNTRUSTED_DATA_RULES}"
+)
+
+SAME_CAUSE_SYSTEM_PROMPT = (
+    "You are IncidentIQ's duplicate-hypothesis reviewer.\n"
+    "Multiple supported hypotheses cite the SAME target_file and diff hunk.\n"
+    "Decide whether they describe the SAME underlying code defect in that file/hunk "
+    "(same_cause=true — e.g. two phrasings of the same bug or its direct test assertion failure) "
+    "or genuinely DISTINCT, incompatible root causes (same_cause=false — e.g. blaming "
+    "unrelated logic vs claiming the change was not in the commit).\n"
     f"{UNTRUSTED_DATA_RULES}"
 )
 
@@ -121,6 +139,7 @@ def build_evaluate_user_prompt(
     hypothesis_id: str,
     claim: str,
     falsifier: str,
+    target_file: str | None = None,
     tool_name: str,
     artifact: str,
     tool_output: str,
@@ -162,6 +181,7 @@ def build_evaluate_user_prompt(
     context_block = ("\n\n" + "\n\n".join(context_parts)) if context_parts else ""
     return (
         f"Hypothesis ID: {hypothesis_id}\n"
+        f"Target file: {target_file or 'none'}\n"
         f"Claim: {claim}\n"
         f"Falsifier: {falsifier}\n"
         f"Tool: {tool_name}\n"
@@ -169,6 +189,21 @@ def build_evaluate_user_prompt(
         f"{context_block}\n\n"
         f"Tool output to evaluate:\n"
         f"{wrap_untrusted_data('tool_output', tool_output, max_chars=6_000)}"
+    )
+
+
+def build_same_cause_user_prompt(
+    *,
+    shared_file: str,
+    shared_hunk: str,
+    hypotheses_text: str,
+) -> str:
+    """Build the prompt checking whether supported hypotheses refer to the same defect."""
+    return (
+        f"Shared target_file: {shared_file}\n\n"
+        f"Shared diff hunk:\n{wrap_untrusted_data('shared_hunk', shared_hunk, max_chars=3_000)}\n\n"
+        f"Supported hypotheses to compare:\n"
+        f"{wrap_untrusted_data('hypotheses', hypotheses_text, max_chars=2_500)}"
     )
 
 
