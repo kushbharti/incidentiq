@@ -299,6 +299,36 @@ def test_derive_hypothesis_verdict_truth_table_and_quote_check() -> None:
     assert quote_exists_in_output("  AssertionError:\n assert 110.0 == 90.0 ", tool_out) is True
     assert quote_exists_in_output("ab", tool_out) is False
 
+    # Multi-line real log verification cases:
+    real_like_log = (
+        "2026-12-28T17:04:56Z tests/test_app.py::test_a FAILED\n"
+        "2026-12-28T17:04:56Z E   assert 110.0 == 90.0\n"
+        "2026-12-28T17:04:56Z tests/test_app.py::test_b FAILED\n"
+        "2026-12-28T17:04:56Z E   assert 125.0 == 75.0\n"
+    )
+    # Two real non-adjacent lines pass (including escaped \n JSON strings).
+    assert (
+        quote_exists_in_output("assert 110.0 == 90.0\nassert 125.0 == 75.0", real_like_log) is True
+    )
+    assert (
+        quote_exists_in_output(
+            "assert 110.0 == 90.0\\nassert 125.0 == 75.0",
+            real_like_log.replace("\n", "\\n"),
+        )
+        is True
+    )
+    # One real + one invented line fails the whole quote.
+    assert (
+        quote_exists_in_output("assert 110.0 == 90.0\ninvented fake line here", real_like_log)
+        is False
+    )
+    # Trivial fragments fail.
+    assert quote_exists_in_output("FAIL", real_like_log) is False
+    assert quote_exists_in_output("FAILED", real_like_log) is False
+    assert quote_exists_in_output("ERROR", real_like_log) is False
+    # A single quoted line must NOT span across two separate output lines.
+    assert quote_exists_in_output("test_a FAILED E assert 110.0 == 90.0", real_like_log) is False
+
 
 async def test_phase1_regressions_h5_file_only_and_h3_falsifier_not_observed() -> None:
     """H5 (commit listing/file change only) is NOT supported; H3 (falsifier='no') is NOT refuted."""

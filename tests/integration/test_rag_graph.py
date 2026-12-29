@@ -23,7 +23,7 @@ from incidentiq.rag.grading import RAGGradeOutput, RAGRewriteOutput
 from incidentiq.rag.retrieval import HybridKnowledgeBase
 
 TModel = TypeVar("TModel", bound=BaseModel)
-KB_DIR = Path(__file__).parents[2] / "data" / "knowledge_base"
+KB_DIR = Path(__file__).parents[1] / "fixtures" / "knowledge_base"
 
 
 class _ScriptedLLM:

@@ -27,21 +27,49 @@ from incidentiq.prompts.hypotheses import (
 
 logger = logging.getLogger(__name__)
 
-MIN_SUPPORTING_QUOTE_CHARS = 4
+MIN_SUPPORTING_QUOTE_CHARS = 6
+_TRIVIAL_QUOTE_TOKENS = frozenset(
+    {"fail", "failed", "failure", "error", "errors", "assert", "warning", "passed", "success"}
+)
 
 
 def _normalize_whitespace(text: str) -> str:
     return " ".join(text.split())
 
 
+def _unescape_newlines(text: str) -> str:
+    return text.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n")
+
+
 def quote_exists_in_output(quote: str | None, tool_output: str) -> bool:
-    """Return True iff quote is a non-trivial verbatim substring of tool_output."""
+    """Verify every non-empty quoted line appears within a single line of tool_output."""
     if not quote or not tool_output:
         return False
-    norm_quote = _normalize_whitespace(quote)
-    if len(norm_quote) < MIN_SUPPORTING_QUOTE_CHARS:
+    quote_lines = [
+        _normalize_whitespace(line)
+        for line in _unescape_newlines(quote).replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    ]
+    non_empty_quote_lines = [line for line in quote_lines if line]
+    if not non_empty_quote_lines:
         return False
-    return norm_quote in _normalize_whitespace(tool_output)
+
+    output_lines = [
+        _normalize_whitespace(line)
+        for line in _unescape_newlines(tool_output)
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .splitlines()
+    ]
+    non_empty_output_lines = [line for line in output_lines if line]
+    if not non_empty_output_lines:
+        return False
+
+    for q_line in non_empty_quote_lines:
+        if len(q_line) < MIN_SUPPORTING_QUOTE_CHARS or q_line.lower() in _TRIVIAL_QUOTE_TOKENS:
+            return False
+        if not any(q_line in out_line for out_line in non_empty_output_lines):
+            return False
+    return True
 
 
 def derive_hypothesis_verdict(

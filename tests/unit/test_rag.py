@@ -13,7 +13,7 @@ from incidentiq.rag.ingestion import load_and_chunk_documents
 from incidentiq.rag.retrieval import HybridKnowledgeBase
 from incidentiq.schemas.incidents import ParsedIncident
 
-KB_DIR = Path(__file__).parents[2] / "data" / "knowledge_base"
+KB_DIR = Path(__file__).parents[1] / "fixtures" / "knowledge_base"
 
 
 def test_load_and_chunk_preserves_frontmatter_and_citations(tmp_path: Path) -> None:

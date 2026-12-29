@@ -63,7 +63,7 @@ def _happy_llm() -> _ScriptedLLM:
             EvidenceEvaluationOutput(
                 falsifier_observed="no",
                 direct_proof_observed=True,
-                supporting_quote="-a\\n+b",
+                supporting_quote="+TIMEOUT=0",
                 summary="Commit diff introduced a breaking config change.",
             ),
             ReportDraftOutput(
@@ -88,7 +88,13 @@ def _mock_github(status_code: int = 200) -> GitHubClient:
                     "sha": "abc1234567890",
                     "commit": {"message": "bad change", "author": {"name": "dev"}},
                     "stats": {"additions": 1, "deletions": 1},
-                    "files": [{"filename": "app.py", "status": "modified", "patch": "-a\n+b"}],
+                    "files": [
+                        {
+                            "filename": "app.py",
+                            "status": "modified",
+                            "patch": "-TIMEOUT=5\n+TIMEOUT=0",
+                        }
+                    ],
                 },
             )
         if request.url.path.endswith("/commits"):
